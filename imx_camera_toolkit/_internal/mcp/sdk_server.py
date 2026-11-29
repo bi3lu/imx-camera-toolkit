@@ -1,11 +1,11 @@
-"""Register local tools on the optional MCP SDK 2.3 server."""
+"""Register camera tools on the optional MCP SDK 2.3 server."""
 
 from __future__ import annotations
 
 import base64
 import json
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from importlib.resources import files
@@ -114,6 +114,14 @@ _TOOLS = {
 DEFAULT_TOOLS = frozenset({"camera_status", "camera_capabilities"})
 
 
+def tool_scopes(enabled_tools: Collection[str]) -> dict[str, str]:
+    """Return the required grant for each enabled tool."""
+    enabled = frozenset(enabled_tools)
+    if not enabled <= _TOOLS.keys():
+        raise ValueError("unknown configured MCP tool")
+    return {name: spec.scope for name, spec in _TOOLS.items() if name in enabled}
+
+
 def _tool(name: str, spec: _ToolSpec, schemas: dict[str, Any]) -> Tool:
     """Publish standalone schemas for offline client validation."""
     output = deepcopy(schemas[spec.output])
@@ -140,50 +148,55 @@ def create_camera_server(
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
     grants: Collection[str] = frozenset({OBSERVER_SCOPE}),
+    request_grants: (
+        Callable[[ServerRequestContext[Any]], Collection[str]] | None
+    ) = None,
 ) -> Server[Any]:
-    """Create the SDK server for an application-managed host and fixed launch grants.
+    """Create an SDK server with fixed launch grants or per-request grants.
 
-    Construct the server before opening capture, then run it over the local
+    Construct the server before opening capture, then run it over the selected
     transport inside the entered host's lifespan. Dispatch uses one asyncio
     event loop. The server does not enter or close the host.
 
     Raises:
         ValueError: If the configured tool set contains an unknown tool name.
     """
-    enabled = frozenset(enabled_tools)
-    if not enabled <= _TOOLS.keys():
-        raise ValueError("unknown configured MCP tool")
+    required_scopes = tool_scopes(enabled_tools)
     scopes = frozenset(grants)
     schemas = json.loads(
         files(__package__)
         .joinpath("tool-contracts.schema.json")
         .read_text(encoding="utf-8")
     )["$defs"]
-    visible = [
-        _tool(name, spec, schemas)
-        for name, spec in _TOOLS.items()
-        if name in enabled and spec.scope in scopes
-    ]
+    tools = {name: _tool(name, _TOOLS[name], schemas) for name in required_scopes}
     limits = host.snapshot_limits
     credit = float(_CALL_BURST)
     last_admission_ns = time.monotonic_ns()
 
     async def list_tools(
-        _context: ServerRequestContext[Any], params: PaginatedRequestParams | None
+        context: ServerRequestContext[Any], params: PaginatedRequestParams | None
     ) -> ListToolsResult:
-        """Expose only the enabled tools allowed by the launch grants."""
+        """Expose only the enabled tools allowed for this request."""
         if params is not None and params.cursor is not None:
             raise ProtocolError(INVALID_PARAMS, "Invalid cursor")
-        return ListToolsResult(tools=visible)
+
+        allowed = scopes if request_grants is None else request_grants(context)
+        return ListToolsResult(
+            tools=[
+                tool for name, tool in tools.items() if required_scopes[name] in allowed
+            ]
+        )
 
     async def call_tool(
-        _context: ServerRequestContext[Any], params: CallToolRequestParams
+        context: ServerRequestContext[Any], params: CallToolRequestParams
     ) -> CallToolResult:
         """Authorize and validate before consuming adapter capacity."""
         nonlocal credit, last_admission_ns
         name = params.name
-        if name not in enabled:
+
+        if name not in required_scopes:
             raise ProtocolError(INVALID_PARAMS, "Unknown tool")
+
         arguments = (
             params.arguments
             if "arguments" in params.model_fields_set
@@ -192,7 +205,9 @@ def create_camera_server(
 
         try:
             with map_tool_errors():
-                if _TOOLS[name].scope not in scopes:
+                allowed = scopes if request_grants is None else request_grants(context)
+
+                if required_scopes[name] not in allowed:
                     raise MCPError("permission_denied")
                 if name == SNAPSHOT_TOOL:
                     parse_snapshot_input(arguments, limits)
