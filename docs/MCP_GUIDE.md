@@ -225,3 +225,6 @@ in this demo. Record that result and the playback, worker and shutdown
 observations in the physical release check. The [CPU observer](#run-the-example-on-jetson)
 is the available path for a timed MCP JPEG.
 [GPU JPEG timing decision](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+
+Run the physical demo check, model parity tests, and matched performance trials
+in the same Jetson session. [Jetson MCP inference validation](mcp/jetson-inference-validation.md)
