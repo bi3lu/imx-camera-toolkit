@@ -176,4 +176,8 @@ compare against that baseline.
 - Before enabling the remote profile, record the security review and passing
   evidence for issuer and audience validation, scope enforcement, trusted
   proxy and origin policy, request limits, redaction and audit retention.
+  Confirm the approved issuer, canonical HTTPS resource URI and client version.
+  Verify the client's authorization-code flow with PKCE, resource binding,
+  scope step-up and credential rotation against that issuer.
   Include control and preview authorization tests for any such tools shipped.
+  [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md)
