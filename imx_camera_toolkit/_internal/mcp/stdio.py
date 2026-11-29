@@ -7,7 +7,12 @@ import os
 import stat
 import sys
 from collections.abc import AsyncIterator, Collection, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    ExitStack,
+    contextmanager,
+)
 from functools import partial
 from threading import Lock
 
@@ -176,13 +181,14 @@ async def serve_camera_stdio(
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
     grants: Collection[str] = frozenset({OBSERVER_SCOPE}),
+    lifespan: AbstractAsyncContextManager[None] | None = None,
 ) -> None:
     """Enter the host and serve one connection until EOF or a failed pipe.
 
     Use this from a subprocess entry point on POSIX with dedicated stdin
     and stdout pipes. The process permanently redirects ordinary stdin to
     the null device and stdout to stderr. Relaunch in a fresh process.
-    A borrowed camera must already be managed by the calling application.
+    A borrowed camera must be managed by the calling application.
     SDK transport tasks exit before the host drains its reads and releases
     any explicitly owned capture.
 
@@ -190,6 +196,8 @@ async def serve_camera_stdio(
         host: A configured, unentered host for the application's primary camera.
         enabled_tools: Fixed tool names permitted for this launch.
         grants: Fixed access scopes assigned by the trusted launcher.
+        lifespan: Optional application context entered after claiming the pipes
+            and exited after the host drains its reads.
 
     Raises:
         ValueError: If the launch tool set or standard descriptors are invalid.
@@ -198,7 +206,11 @@ async def serve_camera_stdio(
     options = server.create_initialization_options()
 
     with _claim_pipes() as (wire_in, wire_out):
-        async with host:
+        async with AsyncExitStack() as stack:
+            if lifespan is not None:
+                await stack.enter_async_context(lifespan)
+
+            await stack.enter_async_context(host)
             incoming, requests = anyio.create_memory_object_stream[
                 SessionMessage | Exception
             ]()

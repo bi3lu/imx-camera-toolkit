@@ -310,13 +310,15 @@ to shut down, then launch a new subprocess to reconnect. The base
 installation provides CLI help. A valid launch with a missing or incompatible
 SDK reports the extra to install on stderr before accessing capture.
 
-An application already managing capture can call the internal async
-`serve_camera_stdio(host)` entry from its subprocess lifespan with a
-borrowed host. Start capture before serving and close it from the parent
-lifespan after serving returns. The entry claims the process's standard
-descriptors once. Ordinary stdin reads return EOF and ordinary stdout
-writes go to stderr through process exit. The [transport ADR](../adr/ADR-mcp-local-sdk-and-transport.md#hosting-and-lifecycle)
-details the pipe and shutdown limits.
+An application can serve its own camera with
+`imx_camera_toolkit.mcp.serve_local_stdio(camera, lifespan=...)`. Importing the
+public module leaves the optional SDK unloaded. The entry validates the
+runtime and claims the process's private pipes before entering the application
+lifespan. Start and stop owned resources in that context. The MCP host drains
+its own reads before exiting it. Ordinary stdin reads return EOF and ordinary
+stdout writes go to stderr through process exit.
+[Embedded TensorRT example](../MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
+[Stdio lifecycle and limits](../adr/ADR-mcp-local-sdk-and-transport.md#hosting-and-lifecycle)
 
 Run the transport and camera tool tests on a POSIX workstation with the
 pinned SDK and pytest installed.
@@ -335,12 +337,11 @@ snapshot limits and CPU/GPU behavior.
 
 ## Inference status
 
-An application can bind its existing `InferenceConsumer` using the internal
-`InferenceReadAdapter.from_worker(worker)` and pass the adapter to `MCPHost`
-as `inference_adapter`. Enable `inference_status` and grant
-`mcp:inference:read` in the trusted launcher. The default local tool set
-and the standalone camera CLI leave it disabled. Omit arguments or send
-`{}`. The host uses one application-bound inference source.
+Pass an application-owned `InferenceConsumer` as `inference` to
+`serve_local_stdio` to enable `inference_status` and grant `mcp:inference:read`.
+The default local tool set and the standalone camera CLI leave it disabled.
+Omit arguments or send `{}`. The host uses one application-bound inference
+source.
 
 | State | Source condition |
 | --- | --- |
@@ -370,9 +371,9 @@ detached before transport writes.
 
 ## Application inference payloads
 
-An application can configure the internal `InferencePayloadSerializer` as
-the `inference_serializer` on its `MCPHost`, alongside the bound inference
-adapter. Configure `source_id`, `model_id`, and `payload_schema` explicitly.
+Pass an `imx_camera_toolkit.mcp.InferencePayloadSerializer` as
+`inference_serializer` alongside the worker to enable `inference_latest`.
+Configure `source_id`, `model_id`, and `payload_schema` explicitly.
 IDs use 1–128 printable ASCII characters without spaces. The schema identifier
 uses 1–256 of those characters and includes the application schema version,
 for example `application/vnd.example.detector.v1+json`. The identifier

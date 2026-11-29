@@ -33,10 +33,11 @@ support claim.
 
 The launch target is an application entry point. The installed
 `imx-camera mcp` command owns one CPU camera. Application-owned capture uses
-the internal stdio entry. The client owns the child process and
-closes its stdin to request graceful shutdown. The
-application validates configuration and grants before opening capture, then
-starts its sources before serving requests. Shutdown stops dispatch and
+the public `imx_camera_toolkit.mcp.serve_local_stdio` entry. The client
+owns the child process and closes its stdin to request graceful shutdown.
+The entry validates the local runtime and claims the private pipes before
+entering the application lifespan. The lifespan starts its sources before
+serving requests. Shutdown stops dispatch and
 releases MCP waits before the application closes its owned producers and
 camera. For borrowed sources, the MCP host only closes its own resources.
 Relaunch starts a fresh process and rediscovers tools. An application with a

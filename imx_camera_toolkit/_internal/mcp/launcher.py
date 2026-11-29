@@ -7,15 +7,13 @@ import asyncio
 import logging
 import sys
 from collections.abc import Sequence
-from importlib.metadata import version
 
 from ..camera.camera import Camera, CameraConfig
 from ..camera.errors import CameraError
+from . import SDK_VERSION, require_sdk_version
 from .camera_adapter import CameraReadAdapter
 from .host import MCPHost
 from .snapshot_adapter import CameraSnapshotAdapter
-
-_SDK_VERSION = "2.3.0"
 
 
 def _sensor_id(value: str) -> int:
@@ -44,8 +42,7 @@ def run(*, sensor_id: int, enable_snapshot: bool) -> int:
     """Validate the optional runtime and serve one camera until disconnect."""
     config = CameraConfig(sensor_id=sensor_id, enable_preview=enable_snapshot)
     try:
-        if version("mcp") != _SDK_VERSION or version("mcp-types") != _SDK_VERSION:
-            raise ImportError(f"MCP requires mcp and mcp-types {_SDK_VERSION}")
+        require_sdk_version()
 
         from .sdk_server import (
             DEFAULT_TOOLS,
@@ -57,7 +54,7 @@ def run(*, sensor_id: int, enable_snapshot: bool) -> int:
 
     except ImportError:
         print(
-            f"The local MCP command requires a working MCP SDK {_SDK_VERSION}. "
+            f"The local MCP command requires a working MCP SDK {SDK_VERSION}. "
             "Install the toolkit's mcp extra in this interpreter:\n"
             f'  uv pip install --python "{sys.executable}" "imx-camera-toolkit[mcp]"',
             file=sys.stderr,
