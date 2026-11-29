@@ -1,0 +1,212 @@
+"""Exercise the Jetson benchmark orchestration without hardware dependencies."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from time import monotonic_ns
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from imx_camera_toolkit.camera import (
+    CameraStats,
+    EncodedStreamDescription,
+    GpuCamera,
+    GpuFrame,
+    VideoCodec,
+    VideoEncodeStats,
+)
+from imx_camera_toolkit.inference import FrameSpec, InferenceResult, TensorOutput
+from imx_camera_toolkit.production_preview import ProductionPreviewServer
+from imx_camera_toolkit.testing import mock_gpu_frame
+from tests.hardware import mcp_inference_benchmark_app as app
+from tests.hardware import test_mcp_inference_jetson as benchmark
+
+
+def _synthetic_process(directory: Path, model: Path, cache: Path) -> None:
+    """Run real benchmark lifecycles, telemetry and stdio with synthetic NVMM."""
+
+    class Camera(GpuCamera):
+        """Publish bounded metadata-only frames through the real worker hub."""
+
+        sequence = 0
+
+        def start(self) -> None:
+            """Start publishing fake frames on the process's async loop."""
+            self._running.set()
+            self._recovery.set_state("running")
+            self.task = asyncio.create_task(self.publish_frames())
+
+        async def publish_frames(self) -> None:
+            """Exercise the latest-frame slot and lease release across threads."""
+            while True:
+                self.sequence += 1
+                frame = mock_gpu_frame(
+                    object(),
+                    width=1280,
+                    height=720,
+                    sequence=self.sequence,
+                    timestamp_ns=monotonic_ns(),
+                )
+                self._gpu_publisher.publish(frame)
+                self._frame_hub.publish(frame)
+                await asyncio.sleep(0.02)
+
+        def stats(self) -> CameraStats:
+            """Report increasing counters without requiring an Argus backend."""
+            return replace(super().stats(), captured_frames=self.sequence)
+
+        @property
+        def video_stats(self) -> VideoEncodeStats:
+            """Report video access units independently of HLS segments."""
+            return VideoEncodeStats(encoded_frames=self.sequence)
+
+        @property
+        def encoded_stream_description(self) -> EncodedStreamDescription:
+            """Include binary codec metadata that must stay out of the JSON."""
+            return EncodedStreamDescription(
+                codec=VideoCodec.H264, sps=bytes.fromhex("6742001f")
+            )
+
+        @property
+        def video_encoder_backend(self) -> str:
+            """Return a consistent resolved encoder across the synthetic pair."""
+            return "x264"
+
+        def stop(self) -> None:
+            """Close the synthetic publisher when the real lifespan ends."""
+            self.task.cancel()
+            super().stop()
+
+    class Runner:
+        """Return a descriptor from the prepared frame without touching pixels."""
+
+        cache_hit = True
+
+        def prepare(self, spec: FrameSpec) -> None:
+            """Confirm every synthetic frame follows the prepared layout."""
+            self.spec = spec
+
+        def infer(self, frame: GpuFrame) -> InferenceResult:
+            """Return deterministic timings and metadata through the real mapper."""
+            assert self.spec == FrameSpec.from_gpu_frame(frame)
+            return InferenceResult(
+                frame.sequence,
+                frame.timestamp_ns,
+                500_000,
+                (TensorOutput("scores", (1, 3), "float32", object()),),
+            )
+
+        def close(self) -> None:
+            """There are no native allocations to release."""
+
+    class Preview(ProductionPreviewServer):
+        """Serve loopback HLS assets without loading the native packager."""
+
+        def start(self) -> None:
+            """Schedule rolling assets while retaining real session accounting."""
+            self._running = True
+            self.task = asyncio.create_task(self.publish_segments())
+
+        async def publish_segments(self) -> None:
+            """Publish bounded synthetic MPEG-TS responses in playlist order."""
+            path = self.config.hls_directory
+            assert path is not None
+            for number in range(200):
+                name = f"segment{number:05}.ts"
+                (path / name).write_bytes(b"G" * 188)
+                temporary = path / "playlist.tmp"
+                temporary.write_text(f"#EXTM3U\n#EXTINF:0.1,\n{name}\n")
+                temporary.replace(path / "playlist.m3u8")
+                await asyncio.sleep(0.2)
+
+        def stop(self) -> None:
+            """Stop synthetic updates before removing the HLS directory."""
+            self.task.cancel()
+            super().stop()
+
+    profile = app.Trial(**json.loads((directory / "trial.json").read_text()))
+    sampler = SimpleNamespace(start=lambda: None, stop=lambda: 42.0, sample_count=2)
+    resources = {
+        "rss_kib": 2048,
+        "fd_count": 6,
+        "thermal": {"thermal_zone0": {"type": "synthetic", "millidegrees_c": 40_000}},
+    }
+    with (
+        patch.object(app, "GpuCamera", Camera),
+        patch.object(app, "ProductionPreviewServer", Preview),
+        patch.object(app, "make_runner", return_value=Runner()),
+        patch.object(app, "TegrastatsSampler", return_value=sampler),
+        patch.object(app, "resources", return_value=resources),
+    ):
+        asyncio.run(app.run(directory, profile, model, cache))
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_benchmark_records_matched_windows_and_live_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check both child modes, retained counters, tool traffic and clean EOF."""
+    pytest.importorskip("mcp")
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("fastapi")
+    command = [
+        sys.executable,
+        "-c",
+        "import runpy, sys; from pathlib import Path; "
+        "runpy.run_path(sys.argv[1])['_synthetic_process'](*map(Path, sys.argv[2:]))",
+        str(Path(__file__).resolve()),
+    ]
+    monkeypatch.setattr(benchmark, "_APP_COMMAND", command)
+
+    async def scenario() -> None:
+        """Compare isolated synthetic runs through the real trial controller."""
+        trial = app.Trial("gpu", jpeg=True, inference=True, preview=True)
+        initial = await benchmark.run_trial(
+            tmp_path / "baseline", trial, tmp_path, tmp_path, 2
+        )
+        loaded_trial = replace(trial, mcp=True)
+        loaded = await benchmark.run_trial(
+            tmp_path / "loaded", loaded_trial, tmp_path, tmp_path, 2
+        )
+        metrics = benchmark.summary(loaded)
+        assert loaded["clean_shutdown"] and initial["clean_shutdown"]
+        assert 1.9 <= metrics["elapsed_seconds"] <= 2.5
+        assert metrics["capture_fps"] > 20
+        assert metrics["gpu_percent"] == 42.0
+        assert loaded["stop"]["preview"]["stream"]["profile_level_id"] == "42001f"
+        assert metrics["preview_delivery"]["segments"] > 0
+        assert metrics["inference_mean_ms"] == 0.5 and metrics["inference_p95_ms"] == 1
+        assert metrics["off_worker_calls"] == metrics["duplicate_sequences"] == 0
+        assert metrics["tools"]["inference_latest"]["outcomes"].keys() == {"ok"}
+        assert metrics["tools"]["camera_snapshot"]["outcomes"].keys() == {
+            "snapshot_unavailable:timing_unavailable"
+        }
+        deltas, issues = benchmark.compare(initial, loaded)
+        assert deltas["rss_peak_delta_kib"] == 0
+        assert "warm_cache_in_both_trials" not in issues
+
+        lower_fps = {**loaded, "stop": {**loaded["stop"]}}
+        lower_fps["stop"]["camera"] = {
+            **loaded["stop"]["camera"],
+            "captured_frames": loaded["start"]["camera"]["captured_frames"] + 5,
+        }
+        _, issues = benchmark.compare(initial, lower_fps)
+        assert "capture_fps" in issues
+
+        overload = await benchmark.run_trial(
+            tmp_path / "overload", loaded_trial, tmp_path, tmp_path, 2, overload=True
+        )
+        calls = benchmark.summary(overload)["tools"]["inference_latest"]["outcomes"]
+        assert calls["ok"] > 0
+        assert calls["rate_limited"] > 0
+        assert overload["post_overload_status"] == "ok"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=40))
