@@ -159,6 +159,15 @@ compare against that baseline.
   preview on Jetson before claiming performance.
   [Latest result contract](mcp/README.md#latest-inference-result) ·
   [Application inference payload contract](mcp/README.md#application-inference-payloads)
+- Run the embedded TensorRT example on Jetson. Record the sensor, JetPack/L4T,
+  frame size and FPS, power mode, preview transport and encoder, model digest,
+  and cache state. Keep browser playback active while an MCP client reads
+  camera status and mapped inference, confirms a stale or absent result, and
+  verifies the GPU JPEG behavior. Confirm one Argus start and shutdown in
+  consumer-before-capture order on EOF. A successful GPU MCP JPEG requires
+  verified acquisition timing for that exact JPEG under drops and recovery.
+  [Embedded example procedure](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
+  [Snapshot timing gate](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
 - Before enabling the remote profile, record the security review and passing
   evidence for issuer and audience validation, scope enforcement, trusted
   proxy and origin policy, request limits, redaction and audit retention.
