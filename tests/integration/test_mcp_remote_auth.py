@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Collection
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -16,17 +18,36 @@ import pytest
 
 from imx_camera_toolkit import CameraStats
 from imx_camera_toolkit._internal.mcp.camera_adapter import CameraReadAdapter
+from imx_camera_toolkit._internal.mcp.contracts import CameraSnapshot
+from imx_camera_toolkit._internal.mcp.errors import MCPError
 from imx_camera_toolkit._internal.mcp.host import MCPHost
+from imx_camera_toolkit._internal.mcp.inference_adapter import InferenceReadAdapter
+from imx_camera_toolkit._internal.mcp.inference_serialization import (
+    InferencePayloadSerializer,
+    JSONValue,
+)
+from imx_camera_toolkit._internal.mcp.remote_limits import (
+    MAX_BODY_BYTES,
+    AdmissionDenied,
+    RemoteAdmission,
+)
 from imx_camera_toolkit._internal.mcp.snapshot_adapter import CameraSnapshotAdapter
+from imx_camera_toolkit.inference import InferenceResult
 
 pytest.importorskip("mcp")
 if TYPE_CHECKING:
     import httpx2
+    from starlette.applications import Starlette
+    from starlette.types import Message, Scope
 else:
     httpx2 = pytest.importorskip("httpx2")
 
 from imx_camera_toolkit._internal.mcp import remote_app  # noqa: E402
-from imx_camera_toolkit._internal.mcp.remote_auth import RemoteOAuthConfig  # noqa: E402
+from imx_camera_toolkit._internal.mcp.remote_auth import (  # noqa: E402
+    RemoteOAuthConfig,
+    RemotePrincipal,
+    TokenIntrospector,
+)
 
 _RESOURCE = "https://camera.example/mcp"
 _ISSUER = "https://issuer.example"
@@ -95,11 +116,17 @@ def _config() -> RemoteOAuthConfig:
 
 
 @asynccontextmanager
-async def _running(
+async def _running_app(
     patch: pytest.MonkeyPatch,
-    camera: CameraFixture,
     issuer: IssuerFixture,
-) -> AsyncIterator[httpx2.AsyncClient]:
+    host: MCPHost,
+    *,
+    tools: Collection[str] = (
+        "camera_status",
+        "camera_capabilities",
+        "camera_snapshot",
+    ),
+) -> AsyncIterator[Starlette]:
     """Enter the real ASGI lifespan with an in-process issuer transport."""
     client_type = httpx2.AsyncClient
     patch.setattr(
@@ -112,37 +139,42 @@ async def _running(
             Limits=httpx2.Limits,
         ),
     )
+    app = remote_app.create_remote_app(host, _config(), enabled_tools=tools)
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@asynccontextmanager
+async def _running(
+    patch: pytest.MonkeyPatch, camera: CameraFixture, issuer: IssuerFixture
+) -> AsyncIterator[httpx2.AsyncClient]:
+    """Call the lifespan-managed app through the HTTP client."""
     host = MCPHost(
         CameraReadAdapter(camera, backend="cpu"), CameraSnapshotAdapter(None)
     )
-    app = remote_app.create_remote_app(
-        host,
-        _config(),
-        enabled_tools={"camera_status", "camera_capabilities", "camera_snapshot"},
-    )
     async with (
-        app.router.lifespan_context(app),
-        client_type(
+        _running_app(patch, issuer, host) as app,
+        httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=app), base_url=_RESOURCE
         ) as client,
     ):
         yield client
 
 
-async def _rpc(
-    client: httpx2.AsyncClient,
+def _rpc_request(
     method: str,
     *,
     credential: str | None = None,
     tool: str | None = None,
-) -> httpx2.Response:
-    """Send a current-revision MCP request on an existing HTTP client."""
+) -> httpx2.Request:
+    """Build a current-revision MCP request for the HTTP or raw ASGI tests."""
     headers = {**_HEADERS, "MCP-Method": method}
     if tool is not None:
         headers["MCP-Name"] = tool
     if credential is not None:
         headers["Authorization"] = f"Bearer {credential}"
-    return await client.post(
+    return httpx2.Request(
+        "POST",
         _RESOURCE,
         headers=headers,
         json={
@@ -158,6 +190,17 @@ async def _rpc(
             },
         },
     )
+
+
+async def _rpc(
+    client: httpx2.AsyncClient,
+    method: str,
+    *,
+    credential: str | None = None,
+    tool: str | None = None,
+) -> httpx2.Response:
+    """Send a current-revision request on an existing client."""
+    return await client.send(_rpc_request(method, credential=credential, tool=tool))
 
 
 def test_remote_discovery_and_sdk_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,3 +382,384 @@ def test_invalid_remote_oauth_configuration(values: dict[str, object]) -> None:
     """Reject ambiguous or incomplete configuration before entering the host."""
     with pytest.raises(ValueError):
         replace(_config(), **values)  # type: ignore[arg-type]
+
+
+def test_remote_body_and_wire_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bound declared and streamed input before issuer calls and final output."""
+
+    async def check() -> None:
+        camera = CameraFixture()
+        issuer = IssuerFixture()
+        issuer.reply("observer", scope=_OBSERVER)
+        request = _rpc_request(
+            "tools/call", credential="observer", tool="camera_status"
+        )
+        headers = {
+            name: value
+            for name, value in request.headers.items()
+            if name != "content-length"
+        }
+        body = request.content.ljust(MAX_BODY_BYTES, b" ")
+
+        async def oversized() -> AsyncIterator[bytes]:
+            """Cross the limit in a second chunk without a declared length."""
+            yield body
+            yield b" "
+            pytest.fail("oversized upload was read after crossing the limit")
+
+        async with _running(monkeypatch, camera, issuer) as client:
+            for content in (body + b" ", oversized()):
+                rejected = await client.post(
+                    _RESOURCE, headers=headers, content=content
+                )
+                assert rejected.status_code == 413
+                assert rejected.headers["cache-control"] == "no-store"
+            assert not issuer.received
+            assert camera.stats_reads == 0
+
+            accepted = await client.post(_RESOURCE, headers=headers, content=body)
+            assert accepted.status_code == 200
+            assert accepted.json()["result"]["isError"] is False
+            assert camera.stats_reads == 1
+
+            monkeypatch.setattr(remote_app, "MAX_RESPONSE_BYTES", 128)
+            rejected = await _rpc(
+                client, "tools/call", credential="observer", tool="camera_status"
+            )
+            assert rejected.status_code == 500
+            assert rejected.json() == {"error": "payload_too_large"}
+            assert rejected.headers["cache-control"] == "no-store"
+
+    asyncio.run(asyncio.wait_for(check(), 5))
+
+
+@pytest.mark.parametrize("phase", ["upload", "issuer"])
+def test_remote_request_deadline(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    """Bound slow input or issuer waits and return admission to the app."""
+
+    async def check() -> None:
+        camera = CameraFixture()
+        issuer = IssuerFixture()
+        issuer.reply("observer", scope=_OBSERVER)
+        request = _rpc_request(
+            "tools/call", credential="observer", tool="camera_status"
+        )
+        stalled = asyncio.Event()
+        original_verify = TokenIntrospector.verify
+
+        async def upload() -> AsyncIterator[bytes]:
+            """Suspend an incomplete body until the application stops reading."""
+            yield b"{"
+            stalled.set()
+            await asyncio.Future[None]()
+
+        async def verify(
+            introspector: TokenIntrospector, credential: str
+        ) -> RemotePrincipal | None:
+            """Suspend the issuer exchange for one credential."""
+            if credential == "slow":
+                stalled.set()
+                await asyncio.Future[None]()
+            return await original_verify(introspector, credential)
+
+        async with _running(monkeypatch, camera, issuer) as client:
+            with monkeypatch.context() as patch:
+                if phase == "upload":
+                    patch.setattr(remote_app, "UPLOAD_SECONDS", 0.1)
+                    response = await client.post(
+                        _RESOURCE,
+                        headers={"Authorization": "Bearer observer"},
+                        content=upload(),
+                    )
+                    assert response.status_code == 408
+                else:
+                    patch.setattr(remote_app, "REQUEST_SECONDS", 0.1)
+                    patch.setattr(TokenIntrospector, "verify", verify)
+                    response = await _rpc(client, "tools/list", credential="slow")
+                    assert response.status_code == 504
+                assert stalled.is_set()
+                assert response.headers["cache-control"] == "no-store"
+                assert issuer.received == []
+            assert (await client.send(request)).status_code == 200
+            assert camera.stats_reads == 1
+
+    asyncio.run(asyncio.wait_for(check(), 5))
+
+
+def test_remote_rate_shares_subject_across_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Charge authenticated attempts to the verified subject across client IDs."""
+
+    async def check() -> None:
+        camera = CameraFixture()
+        issuer = IssuerFixture()
+        issuer.reply("first", scope=_OBSERVER)
+        issuer.reply("rotated", scope=_OBSERVER, client_id="other-client")
+        issuer.reply("second", scope=_OBSERVER, sub="other-subject")
+        now = 0
+        monkeypatch.setattr(
+            remote_app, "RemoteAdmission", partial(RemoteAdmission, lambda: now)
+        )
+        async with _running(monkeypatch, camera, issuer) as client:
+            for _ in range(16):
+                assert (
+                    await _rpc(client, "tools/list", credential="first")
+                ).status_code == 200
+            response = await _rpc(
+                client, "tools/call", credential="rotated", tool="camera_status"
+            )
+            assert response.status_code == 429
+            assert response.headers["retry-after"] == "1"
+            assert response.headers["cache-control"] == "no-store"
+            assert camera.stats_reads == 0
+            assert (
+                await _rpc(
+                    client, "tools/call", credential="second", tool="camera_status"
+                )
+            ).status_code == 200
+            now += 1_000_000_000
+            assert (
+                await _rpc(
+                    client, "tools/call", credential="rotated", tool="camera_status"
+                )
+            ).status_code == 200
+            assert camera.stats_reads == 2
+
+    asyncio.run(asyncio.wait_for(check(), 5))
+
+
+def test_remote_admission_caps_and_expiration() -> None:
+    """Bound ingress, global work and principal state with a controlled clock."""
+    now = 0
+    admission = RemoteAdmission(lambda: now)
+    for _ in range(32):
+        admission.enter_ingress()
+        admission.leave_ingress()
+    with pytest.raises(AdmissionDenied) as rate:
+        admission.enter_ingress()
+    assert rate.value.status == 429
+
+    now += 1_000_000_000
+    for _ in range(16):
+        admission.enter_ingress()
+    with pytest.raises(AdmissionDenied) as incoming:
+        admission.enter_ingress()
+    assert incoming.value.status == 503
+    admission.leave_ingress()
+    admission.enter_ingress()
+
+    principals = [
+        RemotePrincipal(_ISSUER, str(subject), "client", frozenset(), 1)
+        for subject in range(257)
+    ]
+    for principal in principals[:-1]:
+        admission.charge(principal)
+    with pytest.raises(AdmissionDenied) as entries:
+        admission.charge(principals[-1])
+    assert entries.value.status == 503
+
+    slots = [admission.reserve(principal, None, 0) for principal in principals[:8]]
+    with pytest.raises(AdmissionDenied) as active:
+        admission.reserve(principals[8], None, 0)
+    assert active.value.status == 503
+    slots[-1].close()
+    admission.reserve(principals[8], None, 0).close()
+
+    now += 60_000_000_000
+    admission.charge(principals[-1])
+    same_principal = admission.reserve(principals[0], None, 0)
+    with pytest.raises(AdmissionDenied) as own_slots:
+        admission.reserve(principals[0], None, 0)
+    assert own_slots.value.status == 429
+    same_principal.close()
+    for slot in slots:
+        slot.close()
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_remote_snapshot_slot_survives_early_http_exit(
+    monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    """Keep a snapshot slot through delayed cancellation cleanup."""
+
+    async def check() -> None:
+        camera = CameraFixture()
+        issuer = IssuerFixture()
+        issuer.reply("first", scope=f"{_SNAPSHOT} {_OBSERVER}")
+        issuer.reply("rotated", scope=_SNAPSHOT)
+        issuer.reply("second", scope=_SNAPSHOT, sub="other-subject")
+        issued = asyncio.Queue[asyncio.Task[CameraSnapshot]]()
+        draining = asyncio.Event()
+        release = asyncio.Event()
+        disconnected = asyncio.Event()
+
+        class Snapshots(CameraSnapshotAdapter):
+            """Block one read and report subsequent adapter admissions."""
+
+            calls = 0
+
+            async def snapshot(
+                self, arguments: object = None, *, deadline_ns: int | None = None
+            ) -> CameraSnapshot:
+                """Keep the first read occupied until its cleanup is released."""
+                self.calls += 1
+                if self.calls == 1:
+                    task = asyncio.current_task()
+                    assert task is not None
+                    issued.put_nowait(task)
+                    try:
+                        await asyncio.Future[None]()
+                    finally:
+                        draining.set()
+                        await asyncio.wait_for(release.wait(), 3)
+                raise MCPError("snapshot_unavailable", reason="no_frame")
+
+        snapshots = Snapshots(None)
+        host = MCPHost(CameraReadAdapter(camera), snapshots)
+
+        async with (
+            _running_app(monkeypatch, issuer, host) as app,
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client,
+        ):
+            call = partial(_rpc, client, "tools/call", tool="camera_snapshot")
+            request = _rpc_request(
+                "tools/call", credential="first", tool="camera_snapshot"
+            )
+            received = False
+
+            async def receive() -> Message:
+                """Return the POST and let the test disconnect it after dispatch."""
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": request.content}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(_: Message) -> None:
+                """A disconnected client should receive no response."""
+                pytest.fail("response sent to disconnected client")
+
+            scope: Scope = {
+                "type": "http",
+                "method": "POST",
+                "scheme": "https",
+                "http_version": "1.1",
+                "path": "/mcp",
+                "query_string": b"",
+                "headers": [(key.lower(), value) for key, value in request.headers.raw],
+            }
+            first = asyncio.create_task(
+                app(scope, receive, send) if disconnect else call(credential="first")
+            )
+            try:
+                job = await asyncio.wait_for(issued.get(), 2)
+                assert (await call(credential="rotated")).status_code == 429
+                other = await call(credential="second")
+                assert other.status_code == 200
+                assert (
+                    json.loads(other.json()["result"]["content"][0]["text"])["code"]
+                    == "snapshot_unavailable"
+                )
+                assert snapshots.calls == 2
+
+                if disconnect:
+                    disconnected.set()
+                response = await asyncio.wait_for(first, 2)
+                if disconnect:
+                    assert response is None
+                else:
+                    assert isinstance(response, httpx2.Response)
+                    assert response.status_code == 200
+                    assert (
+                        json.loads(response.json()["result"]["content"][0]["text"])[
+                            "code"
+                        ]
+                        == "request_timeout"
+                    )
+                await asyncio.wait_for(draining.wait(), 2)
+                assert (await call(credential="rotated")).status_code == 429
+                assert snapshots.calls == 2
+                release.set()
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(job), 2)
+                assert (await call(credential="rotated")).status_code == 200
+                assert snapshots.calls == 3
+            finally:
+                release.set()
+                if not first.done():
+                    first.cancel()
+                    await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(check(), 8))
+
+
+def test_remote_mapper_slot_survives_tool_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retain the one physical mapper slot while other tools remain available."""
+
+    async def check() -> None:
+        camera = CameraFixture()
+        issuer = IssuerFixture()
+        scope = f"{_OBSERVER} mcp:inference:read"
+        issuer.reply("first", scope=scope)
+        issuer.reply("second", scope=scope, sub="other-subject")
+        release = threading.Event()
+
+        class Cached:
+            """Expose one current result without launching an inference worker."""
+
+            @property
+            def latest_result(self) -> InferenceResult:
+                """Return a fresh sample with no raw tensors."""
+                return InferenceResult(1, time.monotonic_ns(), 1, ())
+
+        def map_result(_: InferenceResult) -> dict[str, JSONValue]:
+            """Hold the worker independently of the client deadline."""
+            assert release.wait(4)
+            return {"ready": True}
+
+        host = MCPHost(
+            CameraReadAdapter(camera),
+            CameraSnapshotAdapter(None),
+            inference_adapter=InferenceReadAdapter(Cached()),
+            inference_serializer=InferencePayloadSerializer(
+                "camera", "model", "test.v1", map_result
+            ),
+        )
+        async with (
+            _running_app(
+                monkeypatch, issuer, host, tools={"inference_latest", "camera_status"}
+            ) as app,
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client,
+        ):
+            latest = partial(_rpc, client, "tools/call", tool="inference_latest")
+            try:
+                timeout = await latest(credential="first")
+                assert timeout.status_code == 200
+                assert (
+                    json.loads(timeout.json()["result"]["content"][0]["text"])["code"]
+                    == "request_timeout"
+                )
+                assert (await latest(credential="first")).status_code == 429
+                assert (await latest(credential="second")).status_code == 503
+                assert (
+                    await _rpc(
+                        client, "tools/call", credential="second", tool="camera_status"
+                    )
+                ).status_code == 200
+                mapping = host._mapping
+                assert mapping is not None and not mapping.done()
+                release.set()
+                await asyncio.wait_for(asyncio.shield(mapping), 2)
+                result = await latest(credential="second")
+                assert result.status_code == 200
+                assert result.json()["result"]["structuredContent"]["payload"] == {
+                    "ready": True
+                }
+            finally:
+                release.set()
+
+    asyncio.run(asyncio.wait_for(check(), 8))

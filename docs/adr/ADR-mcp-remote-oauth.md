@@ -51,13 +51,51 @@ Repeated authorization fields or a Bearer scheme without a credential receive
 [Access matrix](ADR-mcp-threat-model-and-access-policy.md#scope-and-tool-policy) ·
 [RFC 6750 Bearer Token Usage](https://www.rfc-editor.org/rfc/rfc6750)
 
+## Request budgets
+
+The remote app applies these provisional limits per ASGI app instance on
+a single asyncio event loop. They use the existing snapshot and mapper limits and
+the offered rates in the [Jetson benchmark](../mcp/jetson-inference-validation.md).
+Confirm the budgets under the actual deployment workload before remote release.
+
+| Boundary | Limit |
+| --- | --- |
+| HTTP ingress, including public metadata | 60 attempts per second with a burst of 32, and up to 16 admitted requests, checked before body reads or introspection. |
+| Protected POST body | 64 KiB even without Content-Length, with a one-second upload deadline. An oversized upload is rejected before introspection or JSON decoding. |
+| Verified identity | 15 attempts per second with a burst of 16, two concurrent requests and one concurrent call of each tool. Charge by exact issuer and subject before JSON decoding, across token rotation and client IDs that share the same subject. |
+| Identity state | 256 entries. Entries with no active work expire after 60 seconds without attempts. The app removes expired entries on a five-second sweep or when the table fills, and refuses new subjects while capacity is exhausted. |
+| Shared dispatch | Eight admitted requests across all subjects, with at most two snapshots, one latest-inference mapping and four calls of each other enabled tool. Admissions do not wait for a free slot. |
+| Response body | 768 KiB for the final stateless JSON response, including the protocol envelope. Snapshot handling also keeps its configured wire limit and the inference mapper keeps its 16 KiB application payload limit. |
+| Deadlines | Four seconds from the ASGI HTTP entry, including upload, introspection, dispatch and response send. Existing inner limits include two seconds for introspection, at most one second for snapshot handling and up to 250 ms for waiting on the mapper. |
+
+HTTP `429` denotes an ingress rate limit or a subject limit. HTTP `503`
+with `Retry-After: 1` denotes shared capacity exhaustion, including a full
+identity table. The `429` responses also include `Retry-After: 1`. A slow
+upload returns `408`, a large upload returns `413`, and expiring the
+overall deadline before response headers returns `504`. If the final JSON
+reply exceeds its cap, HTTP `500` carries `{"error":"payload_too_large"}`.
+Existing tool errors still report conditions such as `request_timeout`
+and snapshot `payload_too_large` in JSON-RPC results.
+
+The subject and shared dispatch slots stay reserved while underlying
+snapshot cleanup or executor work remains active, even after an HTTP
+disconnect or timeout. A subject cannot take both snapshot slots. An
+occupied mapper is shared across subjects, while observer tools retain
+their own capacity. Token introspection still runs on every admitted
+credentialed request. The deployment proxy owns connection and header
+budgets, client isolation before identity is known, body restrictions at
+the edge and downstream send timeouts. These app budgets cover the MCP
+listener. Browser preview streams use their own delivery path.
+
 ## Verification
 
 The workstation test uses the pinned Python SDK client over an in-process
 ASGI transport with an isolated introspection fixture. It exercises protected
 resource discovery, authenticated list and call, denied camera reads,
 invalid token claims, wrong Host and Origin, credential revocation and
-replacement, and issuer failures.
+replacement, and issuer failures. It also exercises oversized and slow
+uploads, the final response cap, rate recovery, two-subject admission,
+and capacity retention during snapshot cleanup and mapper execution.
 
 ```bash
 uv run --frozen --extra mcp --extra preview --group dev \
@@ -67,5 +105,7 @@ uv run --frozen --extra mcp --extra preview --group dev \
 Before deployment, record the chosen issuer or gateway, client version and
 registration, canonical resource URI, and introspection claim compatibility.
 Verify client login, scope step-up and issuer rotation over TLS in the target
-environment. Request admission, audit, proxy configuration and remote release
-acceptance are tracked in the [release checklist](../RELEASE_CHECKLIST.md#mcp-release-gates).
+environment. Record matched device evidence for normal and overloaded HTTP
+traffic, including access for a second subject and recovery after pressure.
+[Remote Jetson trial](../mcp/jetson-inference-validation.md#remote-http-admission-trial) ·
+[Release checklist](../RELEASE_CHECKLIST.md#mcp-release-gates)

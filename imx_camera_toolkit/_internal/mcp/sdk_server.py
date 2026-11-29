@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from importlib.resources import files
 from math import ceil
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp import MCPError as ProtocolError
 from mcp.server import ServerRequestContext
@@ -40,6 +40,9 @@ from .validation import (
     validate_camera_input,
     validate_inference_status_input,
 )
+
+if TYPE_CHECKING:
+    from .remote_limits import RemoteRequest
 
 OBSERVER_SCOPE = "mcp:camera:status"
 SNAPSHOT_SCOPE = "mcp:snapshot:read"
@@ -148,8 +151,8 @@ def create_camera_server(
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
     grants: Collection[str] = frozenset({OBSERVER_SCOPE}),
-    request_grants: (
-        Callable[[ServerRequestContext[Any]], Collection[str]] | None
+    remote_request: (
+        Callable[[ServerRequestContext[Any]], RemoteRequest | None] | None
     ) = None,
 ) -> Server[Any]:
     """Create an SDK server with fixed launch grants or per-request grants.
@@ -173,6 +176,17 @@ def create_camera_server(
     credit = float(_CALL_BURST)
     last_admission_ns = time.monotonic_ns()
 
+    def remote_grants(request: RemoteRequest | None) -> frozenset[str]:
+        """Use verified grants only while the HTTP request remains admitted."""
+        if (
+            request is None
+            or request.closed
+            or time.monotonic_ns() >= request.deadline_ns
+            or time.time() >= request.principal.expires_at
+        ):
+            return frozenset()
+        return request.principal.scopes
+
     async def list_tools(
         context: ServerRequestContext[Any], params: PaginatedRequestParams | None
     ) -> ListToolsResult:
@@ -180,7 +194,9 @@ def create_camera_server(
         if params is not None and params.cursor is not None:
             raise ProtocolError(INVALID_PARAMS, "Invalid cursor")
 
-        allowed = scopes if request_grants is None else request_grants(context)
+        allowed = (
+            scopes if remote_request is None else remote_grants(remote_request(context))
+        )
         return ListToolsResult(
             tools=[
                 tool for name, tool in tools.items() if required_scopes[name] in allowed
@@ -205,7 +221,16 @@ def create_camera_server(
 
         try:
             with map_tool_errors():
-                allowed = scopes if request_grants is None else request_grants(context)
+                request = None if remote_request is None else remote_request(context)
+
+                if remote_request is None:
+                    allowed = scopes
+
+                else:
+                    if request is None or request.tool != name:
+                        raise MCPError("permission_denied")
+
+                    allowed = remote_grants(request)
 
                 if required_scopes[name] not in allowed:
                     raise MCPError("permission_denied")
@@ -219,22 +244,35 @@ def create_camera_server(
                     validate_camera_input(arguments)
 
                 now = time.monotonic_ns()
-                credit = min(
-                    _CALL_BURST,
-                    credit
-                    + (now - last_admission_ns) * _CALLS_PER_SECOND / _NS_PER_SECOND,
-                )
-                last_admission_ns = now
-                if credit < 1:
-                    delay_ms = ceil((1 - credit) * 1000 / _CALLS_PER_SECOND)
-                    raise MCPError("rate_limited", retry_after_ms=delay_ms)
-                credit -= 1
+                if remote_request is None:
+                    credit = min(
+                        _CALL_BURST,
+                        credit
+                        + (now - last_admission_ns)
+                        * _CALLS_PER_SECOND
+                        / _NS_PER_SECOND,
+                    )
+                    last_admission_ns = now
+                    if credit < 1:
+                        delay_ms = ceil((1 - credit) * 1000 / _CALLS_PER_SECOND)
+                        raise MCPError("rate_limited", retry_after_ms=delay_ms)
+                    credit -= 1
+
+                track_work = None if request is None else request.track
 
                 image = None
+
                 if name == SNAPSHOT_TOOL:
                     deadline_ns = now + _REQUEST_TIMEOUT_NS
-                    snapshot = await host.snapshot(arguments, deadline_ns=deadline_ns)
+
+                    if request is not None:
+                        deadline_ns = min(deadline_ns, request.deadline_ns)
+
+                    snapshot = await host.snapshot(
+                        arguments, deadline_ns=deadline_ns, track_work=track_work
+                    )
                     size = len(snapshot.jpeg)
+
                     if (
                         size > limits.max_jpeg_bytes
                         or 4 * ((size + 2) // 3) > limits.max_response_bytes
@@ -251,7 +289,9 @@ def create_camera_server(
                 elif name == INFERENCE_STATUS_TOOL:
                     data = asdict(host.inference_status(arguments))
                 elif name == INFERENCE_LATEST_TOOL:
-                    data = dict(await host.inference_latest(arguments))
+                    data = dict(
+                        await host.inference_latest(arguments, track_work=track_work)
+                    )
                 else:
                     data = asdict(host.capabilities(arguments))
 
