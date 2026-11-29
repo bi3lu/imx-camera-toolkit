@@ -166,3 +166,33 @@ The GPU snapshot tests expect `snapshot_unavailable` with
 successful GPU MCP JPEG check pending until exact acquisition-time
 provenance is verified under drops and recovery.
 [GPU snapshot timing gate](../adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+
+## Remote HTTP admission trial
+
+Run this trial after a test deployment of the authenticated remote MCP
+app is available on the physical Jetson. Use the same capture, TensorRT,
+HLS and JPEG profile, sampling, matched-pair setup and device gates above.
+Reuse the application-owned binding for both HTTP subjects. Keep the HTTP
+listener, TLS and approved issuer configuration fixed between the quiet and
+loaded arms. Use two verified subjects with the appropriate tool grants and
+keep credentials, images, and tensors out of the evidence.
+
+1. Measure one quiet arm with the remote app and preview running. In the
+   normal arm, offer the regular combined workload above over HTTP. Split
+   the rates across two subjects and record upstream introspection latency
+   alongside client round-trip latency.
+2. In the overload arm, have the first subject offer at least 45 requests per
+   second through bounded client concurrency. Offer five status requests per
+   second from the second subject. Record both offered rates and outcomes by
+   subject, including HTTP `429` and `503` and successful responses. Require
+   that the second subject completes at least 90% of its status requests
+   and that capture, inference, and HLS meet the matched device gates.
+3. Stop the overload and confirm both subjects can make a successful status
+   call after the advertised retry interval. Repeat the comparison in three
+   30-second pairs and retain the actual rates, p95 latencies, response
+   counts, process resource samples and physical gate deltas.
+
+The supplied Jetson harness drives stdio. Use the deployment HTTP client
+for this additional trial and retain its version and workload settings with
+the evidence. The remote budgets and outcome mappings are documented in the
+[OAuth ADR](../adr/ADR-mcp-remote-oauth.md#request-budgets).

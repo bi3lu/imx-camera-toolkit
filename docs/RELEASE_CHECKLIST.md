@@ -183,5 +183,9 @@ compare against that baseline.
   Confirm the approved issuer, canonical HTTPS resource URI and client version.
   Verify the client's authorization-code flow with PKCE, resource binding,
   scope step-up and credential rotation against that issuer.
+  Run the matched Jetson HTTP trial with two verified subjects. Record
+  throttling, second-subject access and recovery alongside the camera,
+  inference and preview metrics.
   Include control and preview authorization tests for any such tools shipped.
-  [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md)
+  [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
+  [Remote Jetson trial](mcp/jetson-inference-validation.md#remote-http-admission-trial)
