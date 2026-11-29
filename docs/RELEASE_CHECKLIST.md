@@ -168,6 +168,11 @@ compare against that baseline.
   verified acquisition timing for that exact JPEG under drops and recovery.
   [Embedded example procedure](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
   [Snapshot timing gate](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+- Run operator-model TensorRT/ONNX Runtime parity, the matched physical
+  CPU/GPU MCP trials, bounded overload, and the 1–2 hour soak. Archive raw
+  measurements and pair deltas, and review every failed gate before claiming
+  performance for a profile.
+  [Jetson MCP inference validation](mcp/jetson-inference-validation.md)
 - Before enabling the remote profile, record the security review and passing
   evidence for issuer and audience validation, scope enforcement, trusted
   proxy and origin policy, request limits, redaction and audit retention.
