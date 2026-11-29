@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 
-from imx_camera_toolkit._internal import cli
+from imx_camera_toolkit._internal import cli, mcp
 from imx_camera_toolkit._internal.benchmarks import CameraBenchmarkResult
 from imx_camera_toolkit._internal.camera.config import CameraConfig
 from imx_camera_toolkit._internal.cli import main
@@ -27,7 +27,7 @@ def test_cli_mcp_help_and_invalid_sensor_precede_runtime(
         """Reject runtime discovery during argument handling."""
         pytest.fail(f"unexpected SDK lookup for {package}")
 
-    monkeypatch.setattr(launcher, "version", unexpected)
+    monkeypatch.setattr(mcp, "version", unexpected)
     with pytest.raises(SystemExit) as help_exit:
         main(("mcp", "--help"))
     assert help_exit.value.code == 0
@@ -62,7 +62,7 @@ def test_cli_mcp_runtime_error_precedes_capture(
         """Reject any attempt to construct a camera."""
         pytest.fail(f"unexpected camera configuration {config}")
 
-    monkeypatch.setattr(launcher, "version", version)
+    monkeypatch.setattr(mcp, "version", version)
     monkeypatch.setattr(launcher, "Camera", camera)
     assert main(("mcp",)) == 1
     captured = capsys.readouterr()

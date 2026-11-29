@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -219,9 +221,26 @@ from imx_camera_toolkit.frames import (
     FrameSource,
     GpuFrameSource,
 )
+from imx_camera_toolkit.mcp import InferencePayloadSerializer, serve_local_stdio
 from imx_camera_toolkit.preview import PreviewBackend as ModulePreviewBackend
 from imx_camera_toolkit.stream import MJPEGStream
 from imx_camera_toolkit.testing import MockCamera, MockFrameSource
+
+
+def test_public_mcp_import_keeps_optional_sdk_unloaded() -> None:
+    """The embedded facade is importable before choosing the optional runtime."""
+    assert callable(serve_local_stdio)
+    assert callable(InferencePayloadSerializer)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import imx_camera_toolkit.mcp; "
+            "assert {'mcp', 'mcp_types'}.isdisjoint(sys.modules)",
+        ],
+        check=True,
+        timeout=10,
+    )
 
 
 def test_public_namespace_reexports_stable_library_types() -> None:
