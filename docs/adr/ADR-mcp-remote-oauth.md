@@ -1,0 +1,71 @@
+# MCP ADR — Remote OAuth resource server
+
+**Status** Experimental foundation. Deployment issuer and client approval is pending.
+
+## Profile
+
+The remote resource server uses the optional MCP Python SDK 2.3.0 and the
+2026-07-28 stateless Streamable HTTP binding. The application binds one
+shared camera host. The internal ASGI factory requires explicit OAuth
+configuration and is outside the default launcher. The local stdio profile
+and browser field-mode authentication use their existing entry points and
+grants.
+[Local SDK and transport](ADR-mcp-local-sdk-and-transport.md) ·
+[MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
+[Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+| Boundary | Contract |
+| --- | --- |
+| Client to resource server | One canonical HTTPS URI with an explicit path, such as `https://camera.example/mcp`. Authenticate each request with an OAuth bearer in the Authorization header. |
+| Resource discovery | The resource server publishes RFC 9728 metadata at `/.well-known/oauth-protected-resource/mcp` for that example. The URL in the challenge, the published resource and the audience derive from the same configuration. |
+| Client to issuer | The issuer publishes its authorization-server metadata, registers clients and implements authorization code with PKCE and RFC 8707 resource indicators. The operator approves the issuer and client registration method. |
+| Resource server to issuer | One configured HTTPS introspection endpoint on the issuer origin. The resource server authenticates with confidential client credentials via HTTP Basic over TLS. It uses a bounded request deadline and response size, without following redirects or environment proxy settings. |
+| Proxy to resource server | The proxy supplies the configured Host and restricts the upstream to a private listener. The app checks Host and any supplied Origin against exact values. Deployment owns TLS, access restrictions and proxy logging. |
+| Transport to tool dispatch | The server passes the verified issuer, subject, client ID, expiry and grants in request-local state. Camera and inference handlers receive no bearer. |
+
+[RFC 9728 Protected Resource Metadata](https://www.rfc-editor.org/rfc/rfc9728) ·
+[RFC 8707 Resource Indicators](https://www.rfc-editor.org/rfc/rfc8707) ·
+[RFC 7662 Token Introspection](https://www.rfc-editor.org/rfc/rfc7662)
+
+## Validation and scope decisions
+
+The issuer determines whether an access token is authentic and active. An
+active response must identify a bearer access token and include the exact
+configured issuer, the MCP URI as its sole audience, the subject and client
+ID, and integer Unix seconds for issuance and expiry. Enforce an optional
+not-before claim and parse the issuer's space-delimited OAuth scope string.
+No grace period applies. Missing scope grants an empty tool list. The
+resource server uses live introspection without a credential cache. Issuer
+key rotation and revocation take effect on the next request once the issuer
+reports the new state. An issuer outage or unusable response returns HTTP
+`503` before any camera operation.
+
+Discovery and dispatch share one enabled-tool grant table. The basic
+challenge requests `mcp:camera:status` when an observer tool is enabled.
+Snapshot and inference require their own exact grants. Both listing and
+direct calls apply the grants for that request. An HTTP `403` for an enabled
+tool includes `insufficient_scope`, the tool's required grant, and the
+metadata URI. Missing or invalid bearers receive `401` with the metadata URI.
+Repeated authorization fields or a Bearer scheme without a credential receive
+`400`. Protected replies use `Cache-Control: no-store`.
+[Access matrix](ADR-mcp-threat-model-and-access-policy.md#scope-and-tool-policy) ·
+[RFC 6750 Bearer Token Usage](https://www.rfc-editor.org/rfc/rfc6750)
+
+## Verification
+
+The workstation test uses the pinned Python SDK client over an in-process
+ASGI transport with an isolated introspection fixture. It exercises protected
+resource discovery, authenticated list and call, denied camera reads,
+invalid token claims, wrong Host and Origin, credential revocation and
+replacement, and issuer failures.
+
+```bash
+uv run --frozen --extra mcp --extra preview --group dev \
+  pytest tests/integration/test_mcp_remote_auth.py --no-cov
+```
+
+Before deployment, record the chosen issuer or gateway, client version and
+registration, canonical resource URI, and introspection claim compatibility.
+Verify client login, scope step-up and issuer rotation over TLS in the target
+environment. Request admission, audit, proxy configuration and remote release
+acceptance are tracked in the [release checklist](../RELEASE_CHECKLIST.md#mcp-release-gates).

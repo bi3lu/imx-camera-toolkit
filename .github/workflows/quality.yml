@@ -53,22 +53,24 @@ jobs:
       - run: uv sync --extra preview --group dev --frozen
       - name: Verify matrix interpreter
         run: >-
-          uv run python -c
+          uv run --no-sync python -c
           "import os, sys; expected = tuple(map(int, os.environ['UV_PYTHON'].split('.')));
           assert sys.version_info[:2] == expected, (sys.version, expected)"
-      - name: Run tests that require no Jetson hardware
+      - name: Run host tests without the MCP SDK
         run: >-
-          uv run pytest tests/unit tests/integration
+          uv run --no-sync pytest tests/unit tests/integration
+          -m "not hardware and not benchmark"
+      - name: Install the optional MCP SDK
+        run: uv sync --extra preview --extra mcp --group dev --frozen
+      - name: Verify the MCP SDK is installed
+        run: uv run --no-sync python -c "import mcp, mcp_types, httpx2"
+      - name: Run host tests with the MCP SDK and enforce coverage
+        run: >-
+          uv run --no-sync pytest tests/unit tests/integration
           -m "not hardware and not benchmark"
           --cov=imx_camera_toolkit/_internal
           --cov-report=term-missing
           --cov-fail-under=70
-      - name: Exercise the optional MCP runtime
-        run: |
-          uv sync --extra preview --extra mcp --group dev --frozen
-          uv run --no-sync python -c "import mcp, mcp_types"
-          uv run --no-sync pytest \
-            tests/integration/test_mcp_stdio.py tests/integration/test_mcp_camera_tools.py
 
   package:
     name: Build distribution

@@ -115,7 +115,9 @@ while the camera owner authorizes the sidecar peer and permitted operations.
 
 ## Remote profile
 
-Remote access is disabled by default. Remote deployment must define issuer
+Remote access is disabled by default. The
+[remote OAuth ADR](ADR-mcp-remote-oauth.md) records the experimental
+resource-server profile. Remote deployment must define issuer
 selection, client registration and compatibility, token format, key rotation,
 the canonical HTTPS resource URI, Protected Resource Metadata and challenge
 behavior. The issuer authenticates and issues audience-bound access tokens.
