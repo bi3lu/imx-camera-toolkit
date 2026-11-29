@@ -10,9 +10,13 @@ uv lock --check
 uv run ruff check .
 uv run black --check .
 uv run mypy imx_camera_toolkit tests
-uv run pytest tests/unit tests/integration -m "not hardware and not benchmark" \
+uv sync --extra preview --group dev --frozen
+uv run --no-sync pytest tests/unit tests/integration \
+  -m "not hardware and not benchmark"
+uv sync --extra preview --extra mcp --group dev --frozen
+uv run --no-sync pytest tests/unit tests/integration -m "not hardware and not benchmark" \
   --cov=imx_camera_toolkit/_internal --cov-report=term-missing \
-  --cov-fail-under=65.5
+  --cov-fail-under=70
 uv audit --frozen
 uv build
 uv export --all-extras --format cyclonedx1.5 --frozen \
