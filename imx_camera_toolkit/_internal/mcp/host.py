@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..inference.contracts import InferenceResult
 from .camera_adapter import CameraReadAdapter
@@ -37,6 +38,7 @@ from .validation import (
 
 _MAX_ACTIVE_SNAPSHOTS = 2
 _MAPPING_TIMEOUT_NS = 250_000_000
+TrackWork = Callable[[asyncio.Future[Any]], None]
 
 
 class CaptureLifecycle(Protocol):
@@ -188,7 +190,10 @@ class MCPHost:
         return self._inference_adapter.latest_result()
 
     async def inference_latest(
-        self, arguments: object = EMPTY_ARGUMENTS
+        self,
+        arguments: object = EMPTY_ARGUMENTS,
+        *,
+        track_work: TrackWork | None = None,
     ) -> InferenceLatest:
         """Map one fresh cached sample and check its age again after mapping.
 
@@ -206,7 +211,7 @@ class MCPHost:
 
         result = adapter.latest_result()
         require_fresh_inference(result, max_age_ms)
-        payload = await self.inference_payload(result)
+        payload = await self.inference_payload(result, track_work=track_work)
         self._require_running()
         age_ms = require_fresh_inference(result, max_age_ms)
         sequence = adapter.frame_sequence(result)
@@ -222,11 +227,14 @@ class MCPHost:
             "inference_time_ms": inference_duration_ms(result),
         }
 
-    async def inference_payload(self, result: InferenceResult) -> InferencePayload:
+    async def inference_payload(
+        self, result: InferenceResult, *, track_work: TrackWork | None = None
+    ) -> InferencePayload:
         """Map the caller's already sampled result without reading the slot again.
 
         The caller applies freshness policy before passing the result here.
         Admission stays occupied until the callback and JSON checks finish.
+        An internal transport can track that same future through cancellation.
 
         Raises:
             MCPError: If dispatch is closed, no mapper is configured, or the
@@ -250,6 +258,9 @@ class MCPHost:
         self._mapping = future
         future.add_done_callback(self._forget_mapping)
 
+        if track_work is not None:
+            track_work(future)
+
         remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
         done, _ = await asyncio.wait((future,), timeout=remaining)
 
@@ -263,12 +274,14 @@ class MCPHost:
         arguments: object = EMPTY_ARGUMENTS,
         *,
         deadline_ns: int | None = None,
+        track_work: TrackWork | None = None,
     ) -> CameraSnapshot:
         """Track a cooperative snapshot read until its task actually exits.
 
         Args:
             arguments: Tool arguments from an authorized caller.
             deadline_ns: Absolute deadline on the server's monotonic clock.
+            track_work: Optional transport callback to track the underlying task.
 
         Raises:
             MCPError: If dispatch is closed or the snapshot fails.
@@ -277,12 +290,16 @@ class MCPHost:
         self._require_running()
         parse_snapshot_input(arguments, self.snapshot_limits)
         timeout = None
+
         if deadline_ns is not None:
             if type(deadline_ns) is not int or deadline_ns < 0:
                 raise MCPError("internal_error")
+
             timeout = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
+
             if timeout <= 0:
                 raise MCPError("request_timeout")
+
         if len(self._snapshots) >= _MAX_ACTIVE_SNAPSHOTS:
             raise MCPError("rate_limited")
 
@@ -291,13 +308,17 @@ class MCPHost:
         )
         self._snapshots[task] = False
         task.add_done_callback(self._forget_snapshot)
+        if track_work is not None:
+            track_work(task)
 
         try:
             if deadline_ns is not None:
                 done, _ = await asyncio.wait((task,), timeout=timeout)
+
                 if not done or time.monotonic_ns() >= deadline_ns:
                     self._cancel_snapshot(task)
                     raise MCPError("request_timeout")
+
                 return task.result()
 
             return await asyncio.shield(task)
@@ -323,6 +344,7 @@ class MCPHost:
 
         close_task = self._close_task
         cancellation: asyncio.CancelledError | None = None
+
         while not close_task.done():
             try:
                 await asyncio.shield(close_task)
@@ -344,6 +366,7 @@ class MCPHost:
 
         if self._mapping is not None:
             await asyncio.gather(self._mapping, return_exceptions=True)
+
         if self._mapping_executor is not None:
             self._mapping_executor.shutdown()
 
