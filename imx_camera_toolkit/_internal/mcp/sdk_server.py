@@ -28,11 +28,13 @@ from mcp_types import (
     TextContent,
     Tool,
 )
+from pydantic import ValidationError
 
 from imx_camera_toolkit import __version__
 
 from .errors import MCPError, map_tool_errors
 from .host import MCPHost
+from .telemetry import current_audit, observe_tool_error
 from .validation import (
     EMPTY_ARGUMENTS,
     parse_inference_latest_input,
@@ -140,6 +142,7 @@ def _tool(name: str, spec: _ToolSpec, schemas: dict[str, Any]) -> Tool:
 
 def _tool_error(error: MCPError) -> CallToolResult:
     """Return only the contract's approved public error fields."""
+    observe_tool_error(error.code)
     return CallToolResult(
         is_error=True,
         content=[TextContent(type="text", text=json.dumps(error.to_payload()))],
@@ -339,11 +342,35 @@ def create_camera_server(
                 )
         return result
 
+    async def observe_remote_call(
+        ctx: ServerRequestContext[Any], call_next: CallNext
+    ) -> HandlerResult:
+        """Classify SDK failures without inspecting messages or validation data."""
+        audit = current_audit.get()
+        try:
+            return await call_next(ctx)
+
+        except (ProtocolError, ValidationError):
+            if audit is not None:
+                audit.outcome = "invalid"
+
+            raise
+
+        except Exception:
+            if audit is not None:
+                audit.outcome = "failed"
+
+            raise
+
     server: Server[Any] = Server(
         "imx-camera-toolkit",
         version=__version__,
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
+    if remote_request is not None:
+        # Replace the pinned SDK's default tracing middleware for remote calls.
+        server.middleware[:] = [observe_remote_call]
+
     server.middleware.append(check_snapshot_size)
     return server

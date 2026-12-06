@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Collection
@@ -11,14 +13,15 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs
+from uuid import UUID
 
 import pytest
 
 from imx_camera_toolkit import CameraStats
 from imx_camera_toolkit._internal.mcp.camera_adapter import CameraReadAdapter
-from imx_camera_toolkit._internal.mcp.contracts import CameraSnapshot
+from imx_camera_toolkit._internal.mcp.contracts import CameraSnapshot, SnapshotMetadata
 from imx_camera_toolkit._internal.mcp.errors import MCPError
 from imx_camera_toolkit._internal.mcp.host import MCPHost
 from imx_camera_toolkit._internal.mcp.inference_adapter import InferenceReadAdapter
@@ -32,6 +35,7 @@ from imx_camera_toolkit._internal.mcp.remote_limits import (
     RemoteAdmission,
 )
 from imx_camera_toolkit._internal.mcp.snapshot_adapter import CameraSnapshotAdapter
+from imx_camera_toolkit._internal.mcp.telemetry import RemoteTelemetry
 from imx_camera_toolkit.inference import InferenceResult
 
 pytest.importorskip("mcp")
@@ -42,7 +46,7 @@ if TYPE_CHECKING:
 else:
     httpx2 = pytest.importorskip("httpx2")
 
-from imx_camera_toolkit._internal.mcp import remote_app  # noqa: E402
+from imx_camera_toolkit._internal.mcp import remote_app, sdk_server  # noqa: E402
 from imx_camera_toolkit._internal.mcp.remote_auth import (  # noqa: E402
     RemoteOAuthConfig,
     RemotePrincipal,
@@ -113,6 +117,15 @@ def _config() -> RemoteOAuthConfig:
     return RemoteOAuthConfig(
         _RESOURCE, _ISSUER, f"{_ISSUER}/introspect", "rs", "rs-secret"
     )
+
+
+def _audit_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    """Read only records from the dedicated audit logger."""
+    return [
+        cast(dict[str, object], json.loads(record.getMessage()))
+        for record in caplog.records
+        if record.name == "imx_camera_toolkit.mcp.audit"
+    ]
 
 
 @asynccontextmanager
@@ -434,7 +447,9 @@ def test_remote_body_and_wire_limits(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("phase", ["upload", "issuer"])
-def test_remote_request_deadline(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+def test_remote_request_deadline(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, phase: str
+) -> None:
     """Bound slow input or issuer waits and return admission to the app."""
 
     async def check() -> None:
@@ -480,14 +495,18 @@ def test_remote_request_deadline(monkeypatch: pytest.MonkeyPatch, phase: str) ->
                 assert stalled.is_set()
                 assert response.headers["cache-control"] == "no-store"
                 assert issuer.received == []
+                event = _audit_records(caplog)[-1]
+                assert event["outcome"] == "timed_out"
+                assert event["request_id"] == response.headers["x-request-id"]
             assert (await client.send(request)).status_code == 200
             assert camera.stats_reads == 1
 
-    asyncio.run(asyncio.wait_for(check(), 5))
+    with caplog.at_level(logging.INFO, logger="imx_camera_toolkit.mcp.audit"):
+        asyncio.run(asyncio.wait_for(check(), 5))
 
 
 def test_remote_rate_shares_subject_across_credentials(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Charge authenticated attempts to the verified subject across client IDs."""
 
@@ -512,6 +531,11 @@ def test_remote_rate_shares_subject_across_credentials(
             assert response.status_code == 429
             assert response.headers["retry-after"] == "1"
             assert response.headers["cache-control"] == "no-store"
+            events = _audit_records(caplog)
+            assert events[-1]["outcome"] == "limited"
+            assert events[-1]["stage"] == "subject"
+            assert events[-1]["principal"] == events[0]["principal"]
+            assert events[-1]["request_id"] == response.headers["x-request-id"]
             assert camera.stats_reads == 0
             assert (
                 await _rpc(
@@ -526,7 +550,8 @@ def test_remote_rate_shares_subject_across_credentials(
             ).status_code == 200
             assert camera.stats_reads == 2
 
-    asyncio.run(asyncio.wait_for(check(), 5))
+    with caplog.at_level(logging.INFO, logger="imx_camera_toolkit.mcp.audit"):
+        asyncio.run(asyncio.wait_for(check(), 5))
 
 
 def test_remote_admission_caps_and_expiration() -> None:
@@ -579,7 +604,7 @@ def test_remote_admission_caps_and_expiration() -> None:
 
 @pytest.mark.parametrize("disconnect", [True, False])
 def test_remote_snapshot_slot_survives_early_http_exit(
-    monkeypatch: pytest.MonkeyPatch, disconnect: bool
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, disconnect: bool
 ) -> None:
     """Keep a snapshot slot through delayed cancellation cleanup."""
 
@@ -667,11 +692,16 @@ def test_remote_snapshot_slot_survives_early_http_exit(
                 if disconnect:
                     disconnected.set()
                 response = await asyncio.wait_for(first, 2)
+                event = _audit_records(caplog)[-1]
+                assert event["tool"] == "camera_snapshot"
                 if disconnect:
                     assert response is None
+                    assert event["outcome"] == "cancelled"
                 else:
                     assert isinstance(response, httpx2.Response)
                     assert response.status_code == 200
+                    assert event["outcome"] == "timed_out"
+                    assert event["request_id"] == response.headers["x-request-id"]
                     assert (
                         json.loads(response.json()["result"]["content"][0]["text"])[
                             "code"
@@ -692,7 +722,8 @@ def test_remote_snapshot_slot_survives_early_http_exit(
                     first.cancel()
                     await asyncio.gather(first, return_exceptions=True)
 
-    asyncio.run(asyncio.wait_for(check(), 8))
+    with caplog.at_level(logging.INFO, logger="imx_camera_toolkit.mcp.audit"):
+        asyncio.run(asyncio.wait_for(check(), 8))
 
 
 def test_remote_mapper_slot_survives_tool_timeout(
@@ -763,3 +794,184 @@ def test_remote_mapper_slot_survives_tool_timeout(
                 release.set()
 
     asyncio.run(asyncio.wait_for(check(), 8))
+
+
+def test_remote_audit_redacts_request_result_and_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Correlate allowlisted outcomes without retaining request or result data."""
+
+    async def check() -> None:
+        issuer = IssuerFixture()
+        issuer.reply(
+            "secret-bearer",
+            scope=f"{_SNAPSHOT} mcp:inference:read",
+            sub="private-subject",
+        )
+        issuer.reply(
+            "secret-rotated",
+            scope=_SNAPSHOT,
+            sub="private-subject",
+            client_id="private-client",
+        )
+        jpeg = b"private-jpeg"
+        image = base64.b64encode(jpeg).decode()
+        sdk_logger = logging.getLogger("mcp.server._streamable_http_modern")
+
+        class Snapshots(CameraSnapshotAdapter):
+            """Return a synthetic JPEG with matching metadata."""
+
+            async def snapshot(
+                self, arguments: object = None, *, deadline_ns: int | None = None
+            ) -> CameraSnapshot:
+                """Return the marker image used to check diagnostic redaction."""
+                return CameraSnapshot(
+                    SnapshotMetadata(1, 1, None, len(jpeg), 1, 0), jpeg
+                )
+
+        class Cached:
+            """Expose a cached result without launching an inference worker."""
+
+            @property
+            def latest_result(self) -> InferenceResult:
+                """Return the synthetic inference publication."""
+                return InferenceResult(1, time.monotonic_ns(), 1, ())
+
+        def mapper(_: InferenceResult) -> dict[str, JSONValue]:
+            """Return private mapped data or raise with a private model path."""
+            if fail_mapper:
+                raise RuntimeError("/private/mapper-model.onnx")
+            return {"result": "private-mapped-value"}
+
+        def sdk_failure(**_: object) -> None:
+            """Emit and raise the private exception at the SDK boundary."""
+            try:
+                raise RuntimeError("/private/sdk-model.onnx")
+            except RuntimeError:
+                sdk_logger.exception("private-sdk-message")
+                raise
+
+        fail_mapper = False
+        host = MCPHost(
+            CameraReadAdapter(CameraFixture()),
+            Snapshots(None),
+            inference_adapter=InferenceReadAdapter(Cached()),
+            inference_serializer=InferencePayloadSerializer(
+                "camera", "model", "test.v1", mapper
+            ),
+        )
+        async with (
+            _running_app(
+                monkeypatch,
+                issuer,
+                host,
+                tools={"camera_status", "camera_snapshot", "inference_latest"},
+            ) as app,
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client,
+        ):
+            denied = await _rpc(
+                client, "tools/call", credential="secret-bearer", tool="camera_status"
+            )
+            assert denied.status_code == 403
+            snapshot = partial(
+                _rpc,
+                client,
+                "tools/call",
+                credential="secret-rotated",
+                tool="camera_snapshot",
+            )
+            success = await snapshot()
+            assert success.json()["result"]["content"][1]["data"] == image
+            latest = partial(
+                _rpc,
+                client,
+                "tools/call",
+                credential="secret-bearer",
+                tool="inference_latest",
+            )
+            mapped = await latest()
+            assert mapped.json()["result"]["structuredContent"]["payload"] == {
+                "result": "private-mapped-value"
+            }
+            fail_mapper = True
+            mapper_failed = await latest()
+            assert "internal_error" in mapper_failed.text
+            with monkeypatch.context() as patch:
+                patch.setattr(sdk_server, "JSONRPCResponse", sdk_failure)
+                failed = await snapshot()
+                assert failed.json()["error"]["code"] == -32603
+
+            request = _rpc_request(
+                "tools/call", credential="secret-bearer", tool="private-tool"
+            )
+            payload = json.loads(request.content)
+            payload["id"] = "private-rpc-id"
+            payload["params"]["arguments"] = {"prompt": "private-prompt"}
+            headers = dict(request.headers)
+            del headers["content-length"]
+            headers["x-request-id"] = "private-caller-id"
+            unknown = await client.post(_RESOURCE, headers=headers, json=payload)
+            assert unknown.json()["error"]["code"] == -32602
+            unauthenticated = await _rpc(client, "tools/call", tool="camera_status")
+            assert unauthenticated.status_code == 401
+
+            events = _audit_records(caplog)
+            responses = [
+                denied,
+                success,
+                mapped,
+                mapper_failed,
+                failed,
+                unknown,
+                unauthenticated,
+            ]
+            ids = [response.headers["x-request-id"] for response in responses]
+            assert len(set(ids)) == len(responses)
+            assert all(UUID(value).version == 4 for value in ids)
+            assert [event["request_id"] for event in events] == ids
+            assert [event["outcome"] for event in events] == [
+                "denied",
+                "completed",
+                "completed",
+                "failed",
+                "failed",
+                "invalid",
+                "denied",
+            ]
+            pseudonym = events[0]["principal"]
+            assert isinstance(pseudonym, str) and len(pseudonym) == 32
+            assert all(event["principal"] == pseudonym for event in events[:-1])
+            assert events[-1]["principal"] is None
+            assert events[0]["tool"] == "camera_status"
+            assert events[-2]["tool"] is None
+            assert events[-2]["operation"] == "tool_call"
+            assert all(event.keys() == events[0].keys() for event in events)
+            telemetry = cast(RemoteTelemetry, app.state.telemetry)
+            metrics = telemetry.snapshot()
+            assert sum(metric.count for metric in metrics) == len(events)
+            assert all(
+                sum(metric.duration_bucket_counts) == metric.count for metric in metrics
+            )
+            for marker in (
+                "secret-bearer",
+                "secret-rotated",
+                "rs-secret",
+                "private-subject",
+                "private-client",
+                "private-tool",
+                "private-rpc-id",
+                "private-prompt",
+                "private-caller-id",
+                "private-jpeg",
+                "private-mapped-value",
+                "/private/mapper-model.onnx",
+                "/private/sdk-model.onnx",
+                "private-sdk-message",
+                image,
+            ):
+                assert marker not in caplog.text
+                assert marker not in repr(metrics)
+            assert pseudonym not in repr(metrics)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(asyncio.wait_for(check(), 5))
