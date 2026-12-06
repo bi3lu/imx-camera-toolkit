@@ -66,6 +66,7 @@ from .publishing import (
     EncodedVideoPublisher,
     GpuFramePublisher,
 )
+from .publishing.jpeg_slot import JPEGPreview
 from .recovery import RecoveryController, is_non_retryable_camera_failure
 
 logger = logging.getLogger(__name__)
@@ -278,6 +279,7 @@ class GpuCamera:
         self.frames_captured = 0
         self.dropped_frames = 0
         self._last_frame_timestamp_ns: int | None = None
+        self._run_start_frame_number = 0
         self._last_capture_timestamp_ns: int | None = None
         self._consecutive_failures = 0
         self.last_error: Exception | None = None
@@ -631,6 +633,22 @@ class GpuCamera:
         """Newest independently encoded preview JPEG."""
         return self._preview_publisher.jpeg
 
+    def _jpeg_preview(self) -> JPEGPreview:
+        """Sample detached GPU preview data with acquisition timing unknown."""
+        config = self._config
+        state = self._recovery.state
+        if state == "running" and not self.running:
+            state = "stopped"
+        return JPEGPreview(
+            state,
+            config.enable_preview,
+            False,
+            config.output_width,
+            config.output_height,
+            config.quality,
+            self._preview_publisher.publication,
+        )
+
     def latest_jpeg(self) -> bytes | None:
         """Return newest preview JPEG without affecting the GPU branch."""
         return self._preview_publisher.jpeg
@@ -669,9 +687,10 @@ class GpuCamera:
 
     def stats(self) -> CameraStats:
         """Return an immutable NVMM capture diagnostics snapshot."""
-        running = self.running
         now_ns = time.monotonic_ns()
+
         with self._stats_lock:
+            running = self.running
             self._prune_capture_timestamps(now_ns)
             capture_fps = self._capture_fps() if running else 0.0
             return CameraStats(
@@ -699,6 +718,10 @@ class GpuCamera:
                 ),
                 consecutive_recovery_failures=(
                     self._recovery.consecutive_failed_restarts
+                ),
+                has_published_frame=(
+                    running
+                    and self._gpu_publisher.frame_number > self._run_start_frame_number
                 ),
             )
 
@@ -750,9 +773,10 @@ class GpuCamera:
             self._backend = backend
             self.last_error = None
             self.last_recovery_error = None
-            self._recovery.record_frame_success()
-            self._recovery.set_state("running")
-            self._running.set()
+            with self._stats_lock:
+                self._run_start_frame_number = self._gpu_publisher.frame_number
+                self._recovery.record_frame_success()
+                self._running.set()
             self._thread = threading.Thread(
                 target=self._capture_loop,
                 name="imx-gpu-camera-capture",
@@ -954,7 +978,12 @@ class GpuCamera:
                     jpeg = backend.read_preview()
 
                     if jpeg is not None:
-                        published = self._preview_publisher.publish(jpeg)
+                        published = self._preview_publisher.publish(
+                            jpeg,
+                            width=self._config.output_width,
+                            height=self._config.output_height,
+                            quality=self._config.quality,
+                        )
 
                         if published:
                             self._metrics.record_stage(

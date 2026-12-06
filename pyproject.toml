@@ -44,6 +44,10 @@ production-preview = [
     "pyyaml>=6.0,<7.0",
     "uvicorn>=0.35,<1.0",
 ]
+mcp = [
+    "anyio>=4.9,<5.0",
+    "mcp==2.3.0",
+]
 tensorrt = [
     "pybind11>=2.11,<3.0",
 ]
@@ -94,7 +98,7 @@ hooks = ["pre-commit>=4.3,<5.0"]
 [tool.uv]
 constraint-dependencies = [
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "virtualenv>=21.14.13",
 ]
 
@@ -149,4 +153,8 @@ pretty = true
 
 [[tool.mypy.overrides]]
 module = ["cv2", "gi", "gi.repository", "yaml"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["httpx2", "mcp", "mcp.*", "mcp_types", "mcp_types.*"]
 ignore_missing_imports = true

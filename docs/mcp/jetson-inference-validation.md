@@ -1,0 +1,198 @@
+# MCP inference validation on Jetson
+
+Use one physical Jetson with a CSI sensor and one operator-supplied ONNX model
+to validate the [shared TensorRT example](../MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera)
+and measure the effect of MCP on capture, inference, and production preview.
+Run the [host and general Jetson gates](../RELEASE_CHECKLIST.md) for the same
+revision. This procedure generates evidence for review on the target device.
+
+## Prepare the device
+
+Use the documented Orin Nano Super, IMX219-77, and JetPack 6.2.3 / L4T 36.5.2
+baseline where available. Record the actual sensor variant, power mode, clocks,
+fan policy, ambient conditions, and display/background workload. Keep the
+environment fixed across pairs. Allow the device to cool before starting and
+keep other applications off the CSI sensor. Check that JetPack supplies
+TensorRT, CUDA, PyGObject, and OpenCV with GStreamer support. The tests also
+use `tegrastats`, `ffmpeg`, and the GStreamer Argus, NVMM JPEG, H.264, and HLS
+plugins. Use the same Git checkout for the demo, parity, and performance runs.
+
+The operator model needs one float32 NCHW image input usable at
+`1 × 3 × HEIGHT × WIDTH` and named outputs supported by both TensorRT and ONNX
+Runtime CPU. Its preprocessing must accept stretched RGB at scale `1/255`.
+Use the same model trust configuration throughout the run. For a signed
+model, set `IMX_MCP_MODEL_PUBLIC_KEY` to the trusted key with the manifest and
+signature next to the model and omit `IMX_MCP_ALLOW_UNSIGNED_MODEL`. Use the
+unsigned opt-in below only for a trusted local fixture.
+
+Run the setup from the repository root on Jetson in Bash.
+
+```bash
+uv venv --python /usr/bin/python3 --system-site-packages --allow-existing .venv
+uv sync --frozen --extra production-preview --extra mcp --extra tensorrt-test --group dev
+uv run --no-sync imx-camera-build-interop
+
+export IMX_MCP_INFERENCE_HARDWARE=1
+export IMX_TENSORRT_INTEGRATION=1
+export IMX_CAMERA_SENSOR=IMX219
+export IMX_CAMERA_SENSOR_ID=0
+export IMX_TENSORRT_ONNX=/absolute/path/to/model.onnx
+export IMX_MCP_ALLOW_UNSIGNED_MODEL=1
+export IMX_MCP_COOLING='Record the actual fan policy and ambient conditions'
+export IMX_MCP_EVIDENCE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/imx-mcp-inference.XXXXXX")"
+```
+
+Set `IMX_MCP_INPUT_HEIGHT` and `IMX_MCP_INPUT_WIDTH` for a model with different
+dimensions. Both default to 640. Set `IMX_MCP_INPUT_NAME` if an explicit tensor
+name is needed. `IMX_MCP_PRECISION` defaults to `fp16`; set it to `fp32` when
+required. Save any model-specific parity tolerances before running the checks.
+`IMX_MCP_PARITY_RTOL` and `IMX_MCP_PARITY_ATOL` default to 0.02 in FP16 and
+0.001 in FP32.
+
+## Run the tests
+
+Run these groups serially. The stock demo test uses one real MCP client and a
+loopback HLS client. It fetches new segments around the tool calls and decodes
+a video frame with FFmpeg. It also checks fresh and stale mapped results, the
+GPU JPEG timing rejection, and clean subprocess exit after MCP EOF. Test
+interactive playback using the [demo browser procedure](../MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera)
+and record browser version, transport, active playback during tool calls,
+and startup/shutdown observations. The automated test covers HLS delivery
+and decoding. The existing Jetson WebRTC gate covers the peer roundtrip.
+
+The parity tests use the generated dynamic fixture and the operator model.
+Within each check, TensorRT and ONNX Runtime use the same CUDA-preprocessed
+frame. The operator check compares every output name, shape, and finite value
+under the chosen tolerances. CPU reads of input tensors are confined to these
+reference checks. The CPU CLI smoke tests also decode the actual MCP JPEG and
+validate its acquisition age.
+
+```bash
+set -o pipefail
+uv run --no-sync pytest -v -s \
+  tests/hardware/test_mcp_jetson.py \
+  tests/integration/test_tensorrt_onnx_parity.py \
+  tests/hardware/test_mcp_inference_jetson.py::test_shared_demo_with_active_hls \
+  2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/functional.log"
+
+uv run --no-sync pytest -v -s \
+  tests/hardware/test_mcp_inference_jetson.py::test_matched_mcp_performance \
+  2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/matched.log"
+
+uv run --no-sync pytest -v -s \
+  tests/hardware/test_mcp_inference_jetson.py::test_mcp_inference_soak \
+  2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/soak.log"
+```
+
+Review skips and nonzero exit statuses from each group. Reserve at least 75
+minutes plus time for CUDA interop, TensorRT engine preparation, Argus
+startup, and the browser check. Each evidence subdirectory is created once.
+Use a new evidence root for a retry and preserve the first attempt.
+
+## Profiles and workloads
+
+Capture requests 1920×1080 from Argus at 30 FPS. Output is 1280×720 except in
+1080p rows. JPEG quality is 65. Production preview uses H.264 at 4 Mbps with
+a 30-frame keyframe interval. It uses the resolved encoder and one loopback
+HLS reader polling the playlist four times per second. Record the resolved
+encoder from the results. The benchmark uses `auto` unless
+`IMX_VIDEO_ENCODER_BACKEND` selects another backend.
+
+| Profile | Trials |
+| --- | --- |
+| CPU and GPU capture only, GPU capture + TensorRT, GPU capture + HLS | Component baselines without MCP |
+| CPU JPEG at 720p and 1080p, GPU JPEG at 1080p | Matched runs with and without MCP status and snapshot traffic |
+| GPU TensorRT + HLS + JPEG at 720p | Matched runs with and without MCP status, snapshot and cached inference traffic |
+| GPU TensorRT + HLS + JPEG at 720p | Bounded MCP overload followed by a successful status read |
+| GPU TensorRT + HLS + JPEG at 720p | Sustained MCP workload for 1–2 hours |
+
+Each pair starts separate capture processes. The baseline omits the MCP
+runtime entry point while keeping camera, encoder, JPEG, model, measurement,
+and HLS client settings matched. The inference component baseline warms the
+device-local engine cache. Inference comparisons require cache hits in both
+arms. The default matrix runs three 30-second windows per arm, alternates the
+order for consecutive pairs, and treats each pair independently. For a dry
+run, `IMX_MCP_WINDOW_SECONDS` accepts 10–300 and `IMX_MCP_REPEATS` accepts 1–5.
+Use at least 30 seconds and three pairs for release evidence. The soak defaults
+to 3,600 seconds. Use `IMX_MCP_SOAK_SECONDS` to choose up to 7,200 seconds.
+Short soak runs down to 600 seconds are available for diagnosis. The soak
+relaunches the shared capture in a fresh process and checks it for ten seconds
+after closing the original connection.
+
+The regular client offers five `camera_status` and one `camera_snapshot` per
+second. The combined profile adds two `inference_status` and five
+`inference_latest` per second. Snapshot age is capped at 2,000 ms with 500 ms
+of wait, and inference result age is capped at 2,000 ms. The overload trial
+offers up to 60 calls per second in batches of four cached result requests.
+The client skips expired slots and records actual offered load. Neither raw
+camera frames, JPEGs, HLS segments, nor tensor values are archived.
+
+## Compare the evidence
+
+Review and agree the following gates before collecting release evidence. The
+defaults are provisional acceptance targets for this benchmark profile.
+
+| Check | Default gate |
+| --- | --- |
+| Capture and video encode | At least 27 capture FPS and, where enabled, 25 encode FPS. At most 5% relative FPS loss per matched pair. Capture stays running with zero recovery events. |
+| Raw and consumer drops | At most +1 percentage point in the capture drop index, `drops/(captured+drops)`. At most +5 points in inference subscription, HLS segment, and named capture-consumer drop measures. |
+| TensorRT throughput and latency | At most 5% relative throughput loss. Mean and p95 for runner duration and frame-to-result time may each increase by at most the greater of 2 ms or 15%. |
+| Runner ownership | No inference failures, off-worker calls, or repeated frame sequences. Runner completions reconcile with successful worker calls, allowing one in flight at a sample boundary. |
+| HLS and JPEG progress | At least one downloaded HLS segment per two seconds, zero missing requested assets, and publications from enabled JPEG branches. HLS diagnostic counts are segment counts. |
+| Normal MCP traffic | At least 90% of each requested rate. Client round-trip p95 at or below 100 ms for both status tools, 300 ms for latest inference, and 1,000 ms for snapshot. All calls have the expected outcome. |
+| Bounded overload | At least 45 requests per second offered. A mix of successful and `rate_limited` results, p95 at or below 300 ms, and a successful status call after a quiet period. |
+| Resident memory and descriptors | At most +64 MiB peak process RSS per matched pair. During soak, at most +32 MiB between early and late five-minute median RSS, and at most +2 in the descriptor high-water mark. Inspect the full series for sustained growth. |
+| Comparable device state | Same resolved video encoder, warm-cache status, power and cooling configuration. Each initial thermal zone reading differs by at most 5 °C within a pair. |
+
+Raw window files include start/end camera, stage and consumer counters, server
+process CPU time, device GPU usage sampled by `tegrastats`, and one-second
+RSS, file-descriptor and thermal readings. CPU percentage is expressed in
+units of one logical core. Capture stage means come from cumulative counter
+deltas. Inference means use each completion inside the measurement window.
+Inference p95 uses one-millisecond histogram upper bounds, with a separately
+identified overflow bucket. MCP tool timings include the client and stdio
+round trip. Use the general Jetson benchmark for the publication-to-consumer
+capture p95.
+
+Archive the environment files, raw `window.json` and `transport.json` files,
+pair deltas, tool and health observations, parity output, process logs, and
+a report. Record skipped configurations and any retries. Include the observed
+capture mode, cooling/power metadata, engine cache condition and client details
+with the report. A failed comparison, parity check, or resource gate blocks
+the performance claim for that profile.
+
+The GPU snapshot tests expect `snapshot_unavailable` with
+`timing_unavailable`. This confirms the current contract and leaves the
+successful GPU MCP JPEG check pending until exact acquisition-time
+provenance is verified under drops and recovery.
+[GPU snapshot timing gate](../adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+
+## Remote HTTP admission trial
+
+Run this trial after a test deployment of the authenticated remote MCP
+app is available on the physical Jetson. Use the same capture, TensorRT,
+HLS and JPEG profile, sampling, matched-pair setup and device gates above.
+Reuse the application-owned binding for both HTTP subjects. Keep the HTTP
+listener, TLS and approved issuer configuration fixed between the quiet and
+loaded arms. Use two verified subjects with the appropriate tool grants and
+keep credentials, images, and tensors out of the evidence.
+
+1. Measure one quiet arm with the remote app and preview running. In the
+   normal arm, offer the regular combined workload above over HTTP. Split
+   the rates across two subjects and record upstream introspection latency
+   alongside client round-trip latency.
+2. In the overload arm, have the first subject offer at least 45 requests per
+   second through bounded client concurrency. Offer five status requests per
+   second from the second subject. Record both offered rates and outcomes by
+   subject, including HTTP `429` and `503` and successful responses. Require
+   that the second subject completes at least 90% of its status requests
+   and that capture, inference, and HLS meet the matched device gates.
+3. Stop the overload and confirm both subjects can make a successful status
+   call after the advertised retry interval. Repeat the comparison in three
+   30-second pairs and retain the actual rates, p95 latencies, response
+   counts, process resource samples and physical gate deltas.
+
+The supplied Jetson harness drives stdio. Use the deployment HTTP client
+for this additional trial and retain its version and workload settings with
+the evidence. The remote budgets and outcome mappings are documented in the
+[OAuth ADR](../adr/ADR-mcp-remote-oauth.md#request-budgets).

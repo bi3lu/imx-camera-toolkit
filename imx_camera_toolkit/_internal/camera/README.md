@@ -303,10 +303,10 @@ to retain frame sequence, timestamps, dimensions, and format.
 
 ## Diagnostics
 
-`Camera.stats()` returns an immutable `CameraStats` snapshot without requiring
-log parsing or a telemetry library. It is suitable as the direct input for a
-health endpoint, Prometheus adapter, watchdog, dashboard, telemetry process,
-or alerting policy.
+`Camera.stats()` and `GpuCamera.stats()` return an immutable `CameraStats`
+snapshot without requiring log parsing or a telemetry library. The snapshot
+can feed a health endpoint, Prometheus adapter, watchdog, dashboard, telemetry
+process, or alerting policy.
 
 ```python
 from imx_camera_toolkit import Camera, CameraConfig
@@ -324,6 +324,7 @@ with Camera(CameraConfig()) as camera:
 | `dropped_frames` | Failed source reads and frames intentionally not published as raw frames. |
 | `capture_fps` | Recent successful source-read rate over a one-second window. |
 | `last_frame_timestamp_ns` | Monotonic timestamp of the most recent successful source read. |
+| `has_published_frame` | Whether the active capture run has published a raw BGR or NVMM frame. |
 | `recovery_count` | Successful backend recovery operations. |
 | `consecutive_failures` | Current uninterrupted source-read failure count. |
 | `running` | Whether the capture worker is active. |
@@ -408,6 +409,14 @@ processed frame buffer may be used when it implements
 `read(timeout=..., copy=False)` and returns an image or toolkit `Frame`.
 
 ## JPEG preview API
+
+CPU and GPU preview publishers retain a single detached JPEG with its
+publication sequence. The CPU publisher also records the acquisition
+timestamp for that encoded frame. The bounded MCP adapter uses this
+provenance to enforce freshness. The GPU preview appsink has no verified
+acquisition correlation, so its existing JPEG interface remains available
+to HTTP consumers. See the
+[bounded snapshot ADR](../../../docs/adr/ADR-mcp-bounded-jpeg-snapshots.md).
 
 ```python
 from imx_camera_toolkit import Camera, CameraConfig

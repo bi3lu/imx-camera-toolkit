@@ -10,9 +10,13 @@ uv lock --check
 uv run ruff check .
 uv run black --check .
 uv run mypy imx_camera_toolkit tests
-uv run pytest tests/unit tests/integration -m "not hardware and not benchmark" \
+uv sync --extra preview --group dev --frozen
+uv run --no-sync pytest tests/unit tests/integration \
+  -m "not hardware and not benchmark"
+uv sync --extra preview --extra mcp --group dev --frozen
+uv run --no-sync pytest tests/unit tests/integration -m "not hardware and not benchmark" \
   --cov=imx_camera_toolkit/_internal --cov-report=term-missing \
-  --cov-fail-under=65.5
+  --cov-fail-under=70
 uv audit --frozen
 uv build
 uv export --all-extras --format cyclonedx1.5 --frozen \
@@ -49,6 +53,11 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 
 ## Release gate
 
+- The local MCP SDK decision is accepted for the tested Jetson configuration.
+  Verify the final release candidate against the recorded baseline and
+  collect evidence for the outstanding Jetson checks.
+  [SDK decision](adr/ADR-mcp-python-sdk-runtime.md) ·
+  [Physical baseline](mcp/jetson-validation.md#remaining-release-checks)
 - Confirm `GpuCamera()` remains usable without a feature flag and reports the
   stable NV12/NVMM contract.
 - Confirm `preview`, `snapshot`, and `test` accept both `--backend cpu` and
@@ -70,3 +79,117 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
   `BIND_NOW`, and a non-executable stack; exercise the opt-in ASan/UBSan build.
 - Create a signed tag only after both CI workflows pass.
 - Never publish or share cached TensorRT `.engine` files as portable assets.
+
+## MCP release gates
+
+The [November 25, 2026 Jetson run](mcp/jetson-validation.md) passed the
+packaged CPU smoke, SDK and native coexistence, local protocol and client
+checks, CPU/GPU capabilities, shared ownership, JPEG timing and matched
+performance trials at commit `0a22d91`. See the evidence page for the
+remaining production workflow checks and the limits of the tested profile.
+
+When validating the final release candidate, use the following checks to
+compare against that baseline.
+
+- Run the packaged CLI smoke with the `mcp` extra and JetPack system packages
+  available. The test starts the observer and snapshot launches in sequence
+  and emits protocol, status, capability and JPEG metadata as JSON.
+
+  ```bash
+  IMX_CAMERA_SENSOR=IMX219 IMX_CAMERA_SENSOR_ID=0 \
+    .venv/bin/python -m pytest -m hardware -s --no-cov \
+    tests/hardware/test_mcp_jetson.py
+  ```
+
+- Compare `camera_capabilities` with the installed sensor, driver mode
+  descriptors and read-only Argus inspection. Verify the active CPU and GPU
+  frame formats after publication with preview off and on. Record operating
+  resolution, FPS, observed control support and JPEG timing support.
+  [MCP capability contract](mcp/README.md#camera-capabilities)
+- Run the selected SDK and stdio profile checks in
+  [local transport ADR](adr/ADR-mcp-local-sdk-and-transport.md#workstation-interoperability-evidence)
+  against the packaged host. Record supported client and protocol versions,
+  JPEG decoding and metadata, unsupported revision handling, cancellation,
+  clean stdout, EOF and relaunch. Verify partial startup cleanup, the 64 KiB
+  input limit and eight outstanding request limit, and shutdown with a
+  blocked output pipe. Repeat the
+  [independent Go client probe](adr/ADR-mcp-local-sdk-and-transport.md#synthetic-camera-host-results)
+  and record the negotiated revision and decoded JPEG dimensions.
+  [Stdio transport tests](../tests/integration/test_mcp_stdio.py)
+- Verify the wheel and source distribution in clean Python 3.10–3.12
+  environments. With the base install, check core imports, MCP help and the
+  missing-runtime message. With the `mcp` extra, check SDK and types versions,
+  invalid launch arguments and a synthetic stdio exchange through the CLI.
+  [Local installation and launch](mcp/README.md#local-stdio-launch)
+- Ask a reader who did not write the [local observer guide](MCP_GUIDE.md) to
+  run both example commands on a working Jetson with dependencies already
+  installed. Record the elapsed time from opening the guide to verifying
+  ready status and opening the saved JPEG, along with any unclear steps.
+  The target is 15 minutes or less.
+- Verify tool registration against the scope names and admin
+  behavior in the [MCP access policy](adr/ADR-mcp-threat-model-and-access-policy.md).
+  Record protocol tests for observer defaults, explicit snapshot opt-in,
+  direct-call denials, disabled tools and the selected local transport boundary.
+  Confirm the local rate and concurrency limits, slot release after
+  cancellation or deadline, and the inclusive UTF-8 response limit.
+  [Camera tool protocol tests](../tests/integration/test_mcp_camera_tools.py)
+- Verify that the packaged tools return the documented domain
+  errors for invalid arguments, exhausted tool budgets, expired deadlines and
+  unexpected failures. Verify that diagnostics stay private and malformed
+  requests use JSON-RPC errors. [MCP error contract](mcp/README.md#errors-and-mcp-representation)
+- Confirm that `camera_status` reports the configured CPU or GPU path and
+  reaches `ready` after that run's first raw frame. Check the stopped state
+  and confirm a restart requires a new publication.
+- Overlap two calls on one stdio connection and record one Argus session
+  and one standalone shutdown. Verify a borrowed camera continues
+  publishing after host shutdown.
+  [Camera ownership smoke checks](adr/ADR-mcp-camera-ownership.md#verification)
+- Decode a CPU MCP snapshot and confirm acquisition age, fixed-source
+  constraints and matching metadata. Verify GPU HTTP JPEG delivery and the
+  built-in GPU MCP snapshot rejection `timing_unavailable`.
+  [Snapshot verification](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+- Compare the matched capture and preview profiles with the recorded
+  [performance baseline](mcp/jetson-validation.md#matched-performance-trials).
+- Verify that the local SDK requires `mcp:inference:read` for
+  `inference_status` and that polling leaves worker ownership and result
+  publication with the application. Before releasing mapped results, verify
+  the provenance and payload checks.
+  [Inference status contract](mcp/README.md#inference-status) ·
+  [MCP threat model](adr/ADR-mcp-threat-model-and-access-policy.md#threats-and-acceptance-evidence)
+- Before releasing `inference_latest`, verify the mapper's JSON limits, sanitized
+  failures and admission after a timeout or disconnect. Check the inclusive
+  freshness boundary, expiry during mapping, and unknown JPEG correlation
+  when sequences coincide. Measure inference polling alongside capture and
+  preview on Jetson before claiming performance.
+  [Latest result contract](mcp/README.md#latest-inference-result) ·
+  [Application inference payload contract](mcp/README.md#application-inference-payloads)
+- Run the embedded TensorRT example on Jetson. Record the sensor, JetPack/L4T,
+  frame size and FPS, power mode, preview transport and encoder, model digest,
+  and cache state. Keep browser playback active while an MCP client reads
+  camera status and mapped inference, confirms a stale or absent result, and
+  verifies the GPU JPEG behavior. Confirm one Argus start and shutdown in
+  consumer-before-capture order on EOF. A successful GPU MCP JPEG requires
+  verified acquisition timing for that exact JPEG under drops and recovery.
+  [Embedded example procedure](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
+  [Snapshot timing gate](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
+- Run operator-model TensorRT/ONNX Runtime parity, the matched physical
+  CPU/GPU MCP trials, bounded overload, and the 1–2 hour soak. Archive raw
+  measurements and pair deltas, and review every failed gate before claiming
+  performance for a profile.
+  [Jetson MCP inference validation](mcp/jetson-inference-validation.md)
+- Before enabling the remote profile, record the security review and passing
+  evidence for issuer and audience validation, scope enforcement, trusted
+  proxy and origin policy, request limits, redaction and audit retention.
+  Confirm the approved issuer, canonical HTTPS resource URI and client version.
+  Verify the client's authorization-code flow with PKCE, resource binding,
+  scope step-up and credential rotation against that issuer.
+  Inspect backend, proxy and collector logs using synthetic sensitive values.
+  Confirm response ID correlation, restricted access, log expiry and the
+  handling of audit sink failures for any enabled write tools.
+  Run the matched Jetson HTTP trial with two verified subjects. Record
+  throttling, second-subject access and recovery alongside the camera,
+  inference and preview metrics.
+  Include control and preview authorization tests for any such tools shipped.
+  [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
+  [Remote audit and telemetry](mcp/remote-audit.md) ·
+  [Remote Jetson trial](mcp/jetson-inference-validation.md#remote-http-admission-trial)
