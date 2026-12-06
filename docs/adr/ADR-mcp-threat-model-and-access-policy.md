@@ -58,9 +58,9 @@ cannot select a grant set in request arguments or protocol metadata.
 | `camera_status` | `mcp:camera:status` | Allow | Allow | Allow | Allow | Deny | v0.9.0 |
 | `camera_capabilities` | `mcp:camera:status` | Allow | Allow | Allow | Allow | Deny | v0.9.0 |
 | `camera_snapshot` | `mcp:snapshot:read` | Deny | Allow | Deny | Deny | Deny | v0.9.0 |
-| `inference_status` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.1 |
-| `inference_latest` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.1 |
-| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.2 |
+| `inference_status` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
+| `inference_latest` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
+| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.0 |
 | `preview_get_url` | `mcp:preview:read` | Deny | Deny | Deny | Deny | Deny | Conditional |
 
 Each named profile above has `mcp:camera:status`. Vision adds
@@ -100,7 +100,7 @@ Start with the observer scope and the two status/capabilities tools. For the
 local demo, the application operator configures the existing bounded JPEG
 source, enables `camera_snapshot`, and explicitly adds `mcp:snapshot:read` to
 the demo client's grants. Inference and write tools are unavailable in v0.9.0.
-The v0.9.1 inference example enables its source and adds `mcp:inference:read`
+The v0.9.0 inference example enables its source and adds `mcp:inference:read`
 explicitly.
 
 Launch the intended executable with fixed arguments and a minimal environment,

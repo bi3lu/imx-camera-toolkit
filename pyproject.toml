@@ -98,7 +98,7 @@ hooks = ["pre-commit>=4.3,<5.0"]
 [tool.uv]
 constraint-dependencies = [
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "virtualenv>=21.14.13",
 ]
 

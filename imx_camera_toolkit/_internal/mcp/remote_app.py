@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -47,6 +47,14 @@ from .remote_limits import (
     RemoteRequest,
 )
 from .sdk_server import DEFAULT_TOOLS, OBSERVER_SCOPE, create_camera_server, tool_scopes
+from .telemetry import (
+    AuditEvent,
+    AuditOutcome,
+    RemoteTelemetry,
+    RequestAudit,
+    current_audit,
+    redact_dependency_logs,
+)
 
 _PROTOCOL_VERSION = "2026-07-28"
 _REQUEST_KEY = "imx_mcp_request"
@@ -55,10 +63,13 @@ _REQUEST_KEY = "imx_mcp_request"
 def _remote_request(context: ServerRequestContext[object]) -> RemoteRequest | None:
     """Retrieve the verified identity and admission for this SDK request."""
     request = context.request
+
     if isinstance(request, Request):
         admission = request.scope.get(_REQUEST_KEY)
+
         if isinstance(admission, RemoteRequest):
             return admission
+
     return None
 
 
@@ -73,6 +84,7 @@ class _RemoteAccess:
         scopes: dict[str, str],
         metadata_url: AnyHttpUrl,
         admission: RemoteAdmission,
+        telemetry: RemoteTelemetry,
     ) -> None:
         """Bind resource policy and budgets shared by this app."""
         uri = urlsplit(config.resource_uri)
@@ -84,6 +96,7 @@ class _RemoteAccess:
         self.scopes = scopes
         self.metadata_url = str(metadata_url)
         self.admission = admission
+        self.telemetry = telemetry
 
     def _reject(
         self, status: int, error: str | None = None, required: str | None = None
@@ -109,44 +122,134 @@ class _RemoteAccess:
             await self.app(scope, receive, send)
             return
 
-        started = False
+        audit = RequestAudit()
+        context = current_audit.set(audit)
 
-        async def no_store(message: Message) -> None:
-            """Keep principal-specific replies and denials out of caches."""
-            nonlocal started
+        try:
+            await self._serve(scope, receive, send, audit)
+
+        finally:
+            current_audit.reset(context)
+            self.telemetry.finish(audit, audit.outcome or "failed")
+
+    async def _serve(
+        self, scope: Scope, receive: Receive, send: Send, audit: RequestAudit
+    ) -> None:
+        """Correlate the response with its final transport or tool outcome."""
+        status: int | None = None
+        sent = False
+        disconnected = False
+
+        async def observed_receive() -> Message:
+            """Record a disconnect during upload, authentication or dispatch."""
+            nonlocal disconnected
+
+            message = await receive()
+
+            if message["type"] == "http.disconnect":
+                disconnected = True
+
+            return message
+
+        async def correlated_send(message: Message) -> None:
+            """Keep protected replies out of caches and attach a server ID."""
+            nonlocal status, sent
 
             if message["type"] == "http.response.start":
-                started = True
+                status = message["status"]
+                headers = Headers(raw=list(message.get("headers", []))).mutablecopy()
+                headers["x-request-id"] = audit.request_id
 
-                if scope["path"] != self.metadata_path or message["status"] != 200:
-                    headers = [
-                        (key, value)
-                        for key, value in message.get("headers", [])
-                        if key.lower() != b"cache-control"
-                    ]
-                    message["headers"] = headers + [(b"cache-control", b"no-store")]
+                if scope["path"] != self.metadata_path or status != 200:
+                    headers["cache-control"] = "no-store"
 
-            await send(message)
+                message["headers"] = headers.raw
 
-        deadline_ns = time.monotonic_ns() + int(REQUEST_SECONDS * 1_000_000_000)
-
-        with anyio.move_on_after(REQUEST_SECONDS) as timeout:
             try:
-                self.admission.enter_ingress()
+                await send(message)
 
-            except AdmissionDenied as error:
-                await self._overloaded(error)(scope, receive, no_store)
+            except OSError:
+                audit.outcome = "cancelled"
+                raise
 
-            else:
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                sent = True
+
+        deadline_ns = audit.started_ns + int(REQUEST_SECONDS * 1_000_000_000)
+        cancelled = anyio.get_cancelled_exc_class()
+
+        try:
+            with anyio.move_on_after(REQUEST_SECONDS) as timeout:
                 try:
-                    await self._route(scope, receive, no_store, deadline_ns)
+                    self.admission.enter_ingress()
 
-                finally:
-                    self.admission.leave_ingress()
+                except AdmissionDenied as error:
+                    audit.outcome = "limited"
+                    await self._overloaded(error)(
+                        scope, observed_receive, correlated_send
+                    )
 
-        if timeout.cancelled_caught and not started:
-            with anyio.move_on_after(0.1):
-                await Response(status_code=504)(scope, receive, no_store)
+                else:
+                    try:
+                        await self._route(
+                            scope, observed_receive, correlated_send, deadline_ns, audit
+                        )
+
+                    finally:
+                        self.admission.leave_ingress()
+
+            if timeout.cancelled_caught:
+                audit.outcome = "timed_out"
+
+                if status is None:
+                    with anyio.move_on_after(0.1):
+                        await Response(status_code=504)(
+                            scope, observed_receive, correlated_send
+                        )
+
+            elif disconnected and not sent:
+                audit.outcome = "cancelled"
+
+            elif audit.outcome is None:
+                audit.outcome = self._http_outcome(status)
+
+        except cancelled:
+            audit.outcome = "cancelled"
+            raise
+
+        except Exception:
+            if audit.outcome != "cancelled":
+                audit.outcome = "failed"
+
+                if status is None and not disconnected:
+                    try:
+                        with anyio.move_on_after(0.1):
+                            await Response(status_code=500)(
+                                scope, observed_receive, correlated_send
+                            )
+
+                    except Exception:
+                        return
+        finally:
+            if disconnected and not sent and audit.outcome != "timed_out":
+                audit.outcome = "cancelled"
+
+    @staticmethod
+    def _http_outcome(status: int | None) -> AuditOutcome:
+        """Classify HTTP replies that have no more specific outcome."""
+        if status in {401, 403, 421}:
+            return "denied"
+
+        if status in {408, 504}:
+            return "timed_out"
+
+        if status in {413, 429}:
+            return "limited"
+
+        if status is None or status >= 500:
+            return "failed"
+
+        return "invalid" if status >= 400 else "completed"
 
     @staticmethod
     def _overloaded(error: AdmissionDenied) -> Response:
@@ -154,12 +257,18 @@ class _RemoteAccess:
         return Response(status_code=error.status, headers={"Retry-After": "1"})
 
     async def _route(
-        self, scope: Scope, receive: Receive, send: Send, deadline_ns: int
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        deadline_ns: int,
+        audit: RequestAudit,
     ) -> None:
         """Check ingress policy before opening the protected POST path."""
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
         path = scope["path"]
+        audit.stage = "http"
 
         if headers.getlist("host") != [self.host]:
             response = Response(status_code=421)
@@ -168,6 +277,7 @@ class _RemoteAccess:
             response = Response(status_code=403)
 
         elif path == self.metadata_path:
+            audit.operation = "discovery"
             await self.app(self._without_credentials(scope), receive, send)
             return
 
@@ -178,7 +288,8 @@ class _RemoteAccess:
             response = self._reject(400, "invalid_request")
 
         else:
-            await self._authenticate(scope, headers, receive, send, deadline_ns)
+            audit.operation = "mcp"
+            await self._authenticate(scope, headers, receive, send, deadline_ns, audit)
             return
 
         await response(scope, receive, send)
@@ -190,12 +301,14 @@ class _RemoteAccess:
         receive: Receive,
         send: Send,
         deadline_ns: int,
+        audit: RequestAudit,
     ) -> None:
         """Check bearer syntax, then bound the upload before introspection."""
         fields = headers.getlist("authorization")
         scheme, _, credential = (fields[0] if fields else "").partition(" ")
         token = credential.lstrip(" ")
         initial = OBSERVER_SCOPE if OBSERVER_SCOPE in self.scopes.values() else None
+        audit.stage = "authorization"
 
         if len(fields) > 1:
             response = self._reject(400, "invalid_request")
@@ -213,6 +326,7 @@ class _RemoteAccess:
             body: bytes | Response | None = b""
 
             if scope["method"] == "POST":
+                audit.stage = "http"
                 with anyio.move_on_after(UPLOAD_SECONDS) as upload:
                     body = await self._read_body(headers, receive)
 
@@ -246,6 +360,7 @@ class _RemoteAccess:
                             disconnected,
                             send,
                             deadline_ns,
+                            audit,
                         )
 
                     finally:
@@ -306,6 +421,7 @@ class _RemoteAccess:
         disconnected: anyio.Event,
         send: Send,
         deadline_ns: int,
+        audit: RequestAudit,
     ) -> None:
         """Apply identity and method policy before reserving SDK capacity."""
         pending = True
@@ -322,6 +438,7 @@ class _RemoteAccess:
             return {"type": "http.disconnect"}
 
         introspector = getattr(scope["app"].state, "introspector", None)
+        audit.stage = "authorization"
 
         try:
             if not isinstance(introspector, TokenIntrospector):
@@ -337,17 +454,25 @@ class _RemoteAccess:
             await self._reject(401, "invalid_token", initial)(scope, replay, send)
             return
 
+        self.telemetry.identify(audit, principal)
+
         try:
+            audit.stage = "subject"
             self.admission.charge(principal)
-            response, tool = self._authorize_tool(scope, headers, body, principal)
+            audit.stage = "authorization"
+            response, tool = self._authorize_tool(
+                scope, headers, body, principal, audit
+            )
 
             if response is None:
+                audit.stage = "dispatch"
                 request = self.admission.reserve(principal, tool, deadline_ns)
 
                 try:
                     request_scope = self._without_credentials(scope)
                     request_scope[_REQUEST_KEY] = request
-                    await self._send_bounded_reply(request_scope, replay, send)
+                    audit.stage = "sdk"
+                    await self._send_bounded_reply(request_scope, replay, send, audit)
 
                 finally:
                     request.close()
@@ -355,12 +480,18 @@ class _RemoteAccess:
                 return
 
         except AdmissionDenied as error:
+            audit.outcome = "limited"
             response = self._overloaded(error)
 
         await response(scope, replay, send)
 
     def _authorize_tool(
-        self, scope: Scope, headers: Headers, body: bytes, principal: RemotePrincipal
+        self,
+        scope: Scope,
+        headers: Headers,
+        body: bytes,
+        principal: RemotePrincipal,
+        audit: RequestAudit,
     ) -> tuple[Response | None, str | None]:
         """Send step-up challenges before SDK validation and classify enabled tools."""
         if scope["method"] != "POST":
@@ -381,10 +512,18 @@ class _RemoteAccess:
         params = payload.get("params")
         name = params.get("name") if isinstance(params, dict) else None
 
-        if payload.get("method") == "tools/call" and isinstance(name, str):
-            required = self.scopes.get(name)
+        if payload.get("method") == "tools/list":
+            audit.operation = "tools_list"
 
-            if required is not None:
+        elif payload.get("method") == "tools/call":
+            audit.operation = "tool_call"
+
+            if (
+                isinstance(name, str)
+                and (required := self.scopes.get(name)) is not None
+            ):
+                audit.tool = name
+
                 if required not in principal.scopes:
                     return self._reject(403, "insufficient_scope", required), None
 
@@ -393,7 +532,7 @@ class _RemoteAccess:
         return None, None
 
     async def _send_bounded_reply(
-        self, scope: Scope, receive: Receive, send: Send
+        self, scope: Scope, receive: Receive, send: Send, audit: RequestAudit
     ) -> None:
         """Check the final stateless JSON reply before committing its headers."""
         start: Message | None = None
@@ -418,7 +557,9 @@ class _RemoteAccess:
                     chunks.append(chunk)
 
         await self.app(scope, receive, collect)
+
         if size > MAX_RESPONSE_BYTES:
+            audit.outcome = "limited"
             await JSONResponse({"error": "payload_too_large"}, status_code=500)(
                 scope, receive, send
             )
@@ -429,13 +570,19 @@ class _RemoteAccess:
 
     @staticmethod
     def _without_credentials(scope: Scope) -> Scope:
-        """Keep transport secrets outside the SDK and domain handlers."""
+        """Strip credentials and caller-supplied correlation before dispatch."""
         return {
             **scope,
             "headers": [
                 (key, value)
                 for key, value in scope["headers"]
-                if key not in {b"authorization", b"cookie", b"proxy-authorization"}
+                if key
+                not in {
+                    b"authorization",
+                    b"cookie",
+                    b"proxy-authorization",
+                    b"x-request-id",
+                }
             ],
         }
 
@@ -445,12 +592,20 @@ def create_remote_app(
     config: RemoteOAuthConfig,
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
+    control_audit_sink: Callable[[AuditEvent], None] | None = None,
 ) -> Starlette:
     """Build the optional ASGI resource server for one shared camera host.
 
     Run ASGI lifespan once on asyncio. It owns the HTTP client, the MCP host
     and the SDK session manager. The operator supplies the HTTPS proxy and
     the upstream bind. The factory does not open a listener.
+
+    Args:
+        host: Shared camera and inference host entered by this app.
+        config: Verified resource and issuer configuration.
+        enabled_tools: Tool names exposed after authorization.
+        control_audit_sink: Optional bounded, local sink that acknowledges
+            durable control audit events. The default profile exposes read tools.
     """
     require_sdk_version()
     scopes = tool_scopes(enabled_tools)
@@ -466,6 +621,7 @@ def create_remote_app(
 
     metadata_url = build_resource_metadata_url(resource_url)
     admission = RemoteAdmission()
+    telemetry = RemoteTelemetry(scopes, control_sink=control_audit_sink)
     server = create_camera_server(
         host, enabled_tools=scopes, grants=(), remote_request=_remote_request
     )
@@ -493,15 +649,16 @@ def create_remote_app(
             manager.run(),
             anyio.create_task_group() as maintenance,
         ):
-            app.state.introspector = TokenIntrospector(config, client)
-            maintenance.start_soon(admission.sweep_idle)
+            with redact_dependency_logs():
+                app.state.introspector = TokenIntrospector(config, client)
+                maintenance.start_soon(admission.sweep_idle)
 
-            try:
-                yield
+                try:
+                    yield
 
-            finally:
-                maintenance.cancel_scope.cancel()
-                app.state.introspector = None
+                finally:
+                    maintenance.cancel_scope.cancel()
+                    app.state.introspector = None
 
     app = Starlette(
         routes=[
@@ -516,11 +673,13 @@ def create_remote_app(
         ],
         lifespan=lifespan,
     )
+    app.state.telemetry = telemetry
     app.add_middleware(
         _RemoteAccess,
         config=config,
         scopes=scopes,
         metadata_url=metadata_url,
         admission=admission,
+        telemetry=telemetry,
     )
     return app

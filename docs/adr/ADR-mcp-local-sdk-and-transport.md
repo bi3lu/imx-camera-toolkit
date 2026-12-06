@@ -153,7 +153,7 @@ cp tests/integration/mcp_go_client.go "$probe_dir/"
 
 ## Application inference serialization
 
-For v0.9.1 the camera-owning process may supply one explicitly versioned
+For v0.9.0 the camera-owning process may supply one explicitly versioned
 model-neutral projection of a cached inference result. Use one dedicated mapper
 thread per configured host, one active mapping and zero queued calls. The
 250 ms deadline bounds the request wait. Timeout and disconnect leave admission
