@@ -87,6 +87,15 @@ budgets, client isolation before identity is known, body restrictions at
 the edge and downstream send timeouts. These app budgets cover the MCP
 listener. Browser preview streams use their own delivery path.
 
+## Audit and telemetry
+
+The app correlates HTTP responses and audit events with a server-generated
+`X-Request-ID`. It counts outcomes with fixed metric labels and records
+verified subjects as app-local pseudonyms. The deployment configures an
+allowlisted local audit logger and retention policy, and verifies that the
+proxy and collector exclude sensitive data.
+[Remote MCP audit and telemetry](../mcp/remote-audit.md)
+
 ## Verification
 
 The workstation test uses the pinned Python SDK client over an in-process
