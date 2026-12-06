@@ -11,14 +11,16 @@
 <h1>IMX Camera Toolkit</h1>
 
 <p>
-  Python camera capture toolkit for NVIDIA Jetson
+  High-performance camera toolkit for NVIDIA Jetson
 </p>
 
 <p>
   <a href="https://pypi.org/project/imx-camera-toolkit/">
     <img src="https://img.shields.io/pypi/v/imx-camera-toolkit?logo=pypi&logoColor=white" alt="PyPI">
   </a>
-  <img src="https://img.shields.io/badge/NVIDIA-Jetson%20Orin-76B900?logo=nvidia&logoColor=white" alt="NVIDIA Jetson Orin">
+  <a href="https://developer.nvidia.com/embedded/jetson-orin">
+    <img src="https://img.shields.io/badge/NVIDIA-Jetson%20Orin-76B900?logo=nvidia&logoColor=white" alt="NVIDIA Jetson Orin">
+  </a>
   <a href="https://developer.nvidia.com/embedded/jetpack-sdk-623">
     <img src="https://img.shields.io/badge/JetPack-6.2.3-76B900" alt="JetPack 6.2.3">
   </a>
@@ -26,8 +28,26 @@
   <a href="https://github.com/bi3lu/imx-camera-toolkit/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License">
   </a>
-  <a href="https://buymeacoffee.com/bi3lu">
-    <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee">
+</p>
+
+<p>
+  <a href="https://developer.nvidia.com/cuda-toolkit">
+    <img src="https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white" alt="CUDA 12.6">
+  </a>
+  <a href="https://developer.nvidia.com/tensorrt">
+    <img src="https://img.shields.io/badge/TensorRT-10.3-76B900?logo=nvidia&logoColor=white" alt="TensorRT 10.3">
+  </a>
+  <a href="https://gstreamer.freedesktop.org/">
+    <img src="https://img.shields.io/badge/GStreamer-1.20-FF9900" alt="GStreamer 1.20">
+  </a>
+  <a href="https://github.com/bi3lu/imx-camera-toolkit/blob/main/docs/MCP_GUIDE.md">
+    <img src="https://img.shields.io/badge/MCP-Preview-8250DF" alt="Model Context Protocol">
+  </a>
+  <a href="https://github.com/bi3lu/imx-camera-toolkit/actions/workflows/quality.yml">
+    <img src="https://github.com/bi3lu/imx-camera-toolkit/actions/workflows/quality.yml/badge.svg?branch=main" alt="Quality">
+  </a>
+  <a href="https://github.com/bi3lu/imx-camera-toolkit/actions/workflows/codeql.yml">
+    <img src="https://github.com/bi3lu/imx-camera-toolkit/actions/workflows/codeql.yml/badge.svg?branch=main" alt="CodeQL">
   </a>
 </p>
 
@@ -169,6 +189,15 @@ uv run pytest tests/unit tests/integration -m "not hardware and not benchmark"
 ```
 
 Hardware tests and benchmarks are separate from the regular test suite.
+
+## Support
+
+If you find this project useful, consider supporting its development
+by starring the repository or buying me a coffee.
+
+<a href="https://buymeacoffee.com/bi3lu">
+  <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee">
+</a>
 
 ## License
 
