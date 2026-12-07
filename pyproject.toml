@@ -55,10 +55,10 @@ tensorrt-build = [
     "pybind11>=2.11,<3.0",
 ]
 model-security = [
-    "cryptography>=50.0,<51",
+    "cryptography>=50.0,<52",
 ]
 tensorrt-test = [
-    "cryptography>=50.0,<51",
+    "cryptography>=50.0,<52",
     "numpy>=1.21,<2.0",
     "onnx>=1.22,<2.0",
     "onnxruntime>=1.18,<1.24",
@@ -86,7 +86,7 @@ packages = ["imx_camera_toolkit"]
 [dependency-groups]
 dev = [
     "black>=26.10.1,<27.0",
-    "cryptography>=50.0,<51",
+    "cryptography>=50.0,<52",
     "httpx>=0.28,<1.0",
     "mypy>=1.15,<3.0",
     "pytest>=9.0.3,<10.0",
