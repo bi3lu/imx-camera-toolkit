@@ -388,3 +388,45 @@ def test_cancelled_close_still_drains_reads_before_stopping_camera(
         assert camera.events == ["start", "released", "released", "stop"]
 
     asyncio.run(scenario())
+
+
+def test_control_worker_survives_disconnect_and_drains_before_capture_stop() -> None:
+    """Hold capacity and the owned camera until an admitted callback completes."""
+    from threading import Event
+
+    async def scenario() -> None:
+        camera = FakeCamera()
+        host = MCPHost(
+            CameraReadAdapter(camera), CameraSnapshotAdapter(None), owned_camera=camera
+        )
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), Event()
+        tracked: list[asyncio.Future[object]] = []
+
+        def write() -> dict[str, object]:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(2)
+            assert camera.running
+            return {"revision": 1}
+
+        async with host:
+            caller = asyncio.create_task(host.apply_control(write, tracked.append))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                assert len(tracked) == 1 and not tracked[0].done()
+                with pytest.raises(MCPError) as busy:
+                    await host.apply_control(write, tracked.append)
+                assert busy.value.code == "rate_limited"
+                closing = asyncio.create_task(host.aclose())
+                await asyncio.sleep(0)
+                assert not closing.done()
+            finally:
+                release.set()
+            await asyncio.wait_for(closing, 2)
+        assert tracked[0].result() == {"revision": 1}
+        assert camera.events == ["start", "stop"]
+
+    asyncio.run(scenario())
