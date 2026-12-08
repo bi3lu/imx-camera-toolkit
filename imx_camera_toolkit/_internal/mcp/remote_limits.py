@@ -28,7 +28,7 @@ _PRINCIPAL_BURST = 16
 _PRINCIPAL_CAPACITY = 256
 _PRINCIPAL_IDLE_NS = 60 * _NS_PER_SECOND
 _PRINCIPAL_SWEEP_SECONDS = 5
-_TOOL_CAPACITY = {"camera_snapshot": 2, "inference_latest": 1}
+_TOOL_CAPACITY = {"camera_set_controls": 1, "camera_snapshot": 2, "inference_latest": 1}
 _OTHER_TOOL_CAPACITY = 4
 
 

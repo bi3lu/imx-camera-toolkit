@@ -32,9 +32,10 @@ from pydantic import ValidationError
 
 from imx_camera_toolkit import __version__
 
+from .control_adapter import CONTROL_TOOL, LiveControls, control_result
 from .errors import MCPError, map_tool_errors
 from .host import MCPHost
-from .telemetry import current_audit, observe_tool_error
+from .telemetry import RemoteTelemetry, current_audit, observe_tool_error
 from .validation import (
     EMPTY_ARGUMENTS,
     parse_inference_latest_input,
@@ -69,7 +70,15 @@ class _ToolSpec:
     dependencies: tuple[str, ...] = ()
 
 
+CONTROL_SCOPE = "mcp:camera:control"
+
 _TOOLS = {
+    CONTROL_TOOL: _ToolSpec(
+        CONTROL_SCOPE,
+        "Apply allowlisted live camera controls.",
+        "LiveControlInput",
+        "LiveControlResult",
+    ),
     "camera_status": _ToolSpec(
         OBSERVER_SCOPE,
         "Read the primary camera state and capture diagnostics.",
@@ -154,6 +163,8 @@ def create_camera_server(
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
     grants: Collection[str] = frozenset({OBSERVER_SCOPE}),
+    controls: LiveControls | None = None,
+    telemetry: RemoteTelemetry | None = None,
     remote_request: (
         Callable[[ServerRequestContext[Any]], RemoteRequest | None] | None
     ) = None,
@@ -168,12 +179,31 @@ def create_camera_server(
         ValueError: If the configured tool set contains an unknown tool name.
     """
     required_scopes = tool_scopes(enabled_tools)
+    if CONTROL_TOOL in required_scopes and (
+        remote_request is None or controls is None or telemetry is None
+    ):
+        raise ValueError("live control requires authenticated remote policy and audit")
     scopes = frozenset(grants)
     schemas = json.loads(
         files(__package__)
         .joinpath("tool-contracts.schema.json")
         .read_text(encoding="utf-8")
     )["$defs"]
+    if controls is not None:
+        for obj in (
+            schemas["LiveControlInput"]["properties"]["controls"],
+            schemas["LiveControlResult"]["properties"]["settings"],
+        ):
+            obj["properties"] = {
+                key: obj["properties"][key] for key in sorted(controls.policy.fields)
+            }
+        inputs = schemas["LiveControlInput"]["properties"]["controls"]["properties"]
+        for field in controls.policy.fields:
+            low, high = getattr(controls.policy, field)
+            inputs[field].update(minimum=low, maximum=high)
+        schemas["LiveControlResult"]["properties"]["settings"]["required"] = sorted(
+            controls.policy.fields
+        )
     tools = {name: _tool(name, _TOOLS[name], schemas) for name in required_scopes}
     limits = host.snapshot_limits
     credit = float(_CALL_BURST)
@@ -243,7 +273,7 @@ def create_camera_server(
                     validate_inference_status_input(arguments)
                 elif name == INFERENCE_LATEST_TOOL:
                     parse_inference_latest_input(arguments)
-                else:
+                elif name != CONTROL_TOOL:
                     validate_camera_input(arguments)
 
                 now = time.monotonic_ns()
@@ -287,6 +317,22 @@ def create_camera_server(
                         mime_type="image/jpeg",
                         data=base64.b64encode(snapshot.jpeg).decode("ascii"),
                     )
+                elif name == CONTROL_TOOL:
+                    if controls is None or telemetry is None or request is None:
+                        raise MCPError("permission_denied")
+
+                    def apply() -> dict[str, object]:
+                        """Complete the audited transition off the SDK event loop."""
+                        update = telemetry.apply_control(
+                            lambda: controls.apply(
+                                arguments,
+                                lambda: CONTROL_SCOPE in remote_grants(request),
+                            ),
+                            requested_fields=controls.requested_fields(arguments),
+                        )
+                        return control_result(update, controls.policy.fields)
+
+                    data = await host.apply_control(apply, request.track)
                 elif name == "camera_status":
                     data = asdict(host.status(arguments))
                 elif name == INFERENCE_STATUS_TOOL:

@@ -28,6 +28,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import require_sdk_version
+from .control_adapter import CONTROL_TOOL, ControlPolicy, LiveControls
 from .host import MCPHost
 from .remote_auth import (
     IssuerUnavailable,
@@ -592,6 +593,7 @@ def create_remote_app(
     config: RemoteOAuthConfig,
     *,
     enabled_tools: Collection[str] = DEFAULT_TOOLS,
+    control_policy: ControlPolicy | None = None,
     control_audit_sink: Callable[[AuditEvent], None] | None = None,
 ) -> Starlette:
     """Build the optional ASGI resource server for one shared camera host.
@@ -604,11 +606,16 @@ def create_remote_app(
         host: Shared camera and inference host entered by this app.
         config: Verified resource and issuer configuration.
         enabled_tools: Tool names exposed after authorization.
+        control_policy: Explicit application policy for the shared primary controller.
         control_audit_sink: Optional bounded, local sink that acknowledges
             durable control audit events. The default profile exposes read tools.
     """
     require_sdk_version()
     scopes = tool_scopes(enabled_tools)
+    if CONTROL_TOOL in scopes and (
+        control_policy is None or not callable(control_audit_sink)
+    ):
+        raise ValueError("live control requires a policy and a durable audit sink")
     url = TypeAdapter(AnyHttpUrl, config=ConfigDict(url_preserve_empty_path=True))
     issuer_url = url.validate_python(config.issuer_uri)
     resource_url = url.validate_python(config.resource_uri)
@@ -623,7 +630,12 @@ def create_remote_app(
     admission = RemoteAdmission()
     telemetry = RemoteTelemetry(scopes, control_sink=control_audit_sink)
     server = create_camera_server(
-        host, enabled_tools=scopes, grants=(), remote_request=_remote_request
+        host,
+        enabled_tools=scopes,
+        grants=(),
+        remote_request=_remote_request,
+        controls=LiveControls(control_policy) if control_policy is not None else None,
+        telemetry=telemetry,
     )
     manager = StreamableHTTPSessionManager(
         server,
