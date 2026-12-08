@@ -1,0 +1,62 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		output discard
+	}
+	servers {
+		protocols h1 h2
+		max_header_size 16KB
+		timeouts {
+			read_header 3s
+			read_body 3s
+			write 8s
+			idle 30s
+		}
+	}
+}
+
+https://:{$MCP_TLS_PORT:443} {
+	bind {$MCP_BIND}
+	tls {$MCP_CERT} {$MCP_KEY}
+	route {
+		@wrongHost not header Host {$MCP_AUTHORITY}
+		respond @wrongHost 421
+		@query expression `{http.request.uri.query} != ""`
+		respond @query 400
+		@wrongOrigin {
+			header Origin *
+			not header Origin {$MCP_ORIGIN}
+		}
+		respond @wrongOrigin 403
+		@browser header Origin {$MCP_ORIGIN}
+		header @browser {
+			Access-Control-Allow-Origin {$MCP_ORIGIN}
+			Access-Control-Expose-Headers "WWW-Authenticate, X-Request-ID, Retry-After"
+			Vary Origin
+		}
+		@preflight {
+			method OPTIONS
+			path /mcp
+			header Origin {$MCP_ORIGIN}
+			header Access-Control-Request-Method POST
+		}
+		header @preflight {
+			Access-Control-Allow-Methods POST
+			Access-Control-Allow-Headers "Authorization, Content-Type, MCP-Protocol-Version, MCP-Method, MCP-Name"
+		}
+		respond @preflight 204
+		@resource path /mcp /.well-known/oauth-protected-resource/mcp
+		reverse_proxy @resource unix/{$MCP_SOCKET} {
+			header_up -Forwarded
+			header_up -X-Forwarded-*
+			flush_interval 1ms
+			transport http {
+				dial_timeout 1s
+				response_header_timeout 5s
+			}
+		}
+		respond 404
+	}
+}

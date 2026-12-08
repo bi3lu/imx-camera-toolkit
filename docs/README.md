@@ -19,6 +19,7 @@ guide when choosing between CPU, GPU, MJPEG, WebRTC, and HLS paths.
 | [MCP camera ownership ADR](adr/ADR-mcp-camera-ownership.md) | Application and transport developers | Bind one primary camera and coordinate host readiness, cancellation, and shutdown. |
 | [MCP threat model and access policy](adr/ADR-mcp-threat-model-and-access-policy.md) | Maintainers and integrators | Review local and remote trust boundaries, tool scopes, and security acceptance tests. |
 | [Local MCP SDK and transport ADR](adr/ADR-mcp-local-sdk-and-transport.md) | Maintainers and client integrators | Reproduce the versioned stdio profile, protocol errors, snapshot exchange and shutdown behavior. |
+| [Remote MCP TLS deployment](MCP_SECURITY.md) | Operators | Provision the private socket and TLS proxy and verify a scoped call from a second machine. |
 | [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) | Maintainers and deployment engineers | Review the resource-server contract and the issuer and client verification required before deployment. |
 | [Remote MCP audit and telemetry](mcp/remote-audit.md) | Maintainers and deployment engineers | Correlate requests and configure local logging, retention, and control audit. |
 | [Bounded MCP JPEG snapshots](adr/ADR-mcp-bounded-jpeg-snapshots.md) | Maintainers and integrators | Review fixed preview sources, acquisition timing, and snapshot verification. |
