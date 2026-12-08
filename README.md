@@ -5,7 +5,6 @@
   src="https://raw.githubusercontent.com/bi3lu/imx-camera-toolkit/main/assets/imx-camera-toolkit-logo.png"
   alt="IMX Camera Toolkit logo"
   width="160"
-  height="160"
 />
 
 <h1>IMX Camera Toolkit</h1>
