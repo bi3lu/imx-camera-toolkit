@@ -3,7 +3,8 @@
 The approved camera tool contracts target v0.9.0. The application-bound
 inference tools target v0.9.0. The control section describes a draft contract.
 The [remote OAuth ADR](../adr/ADR-mcp-remote-oauth.md) describes how the
-experimental HTTP resource server applies the same tool scopes.
+experimental HTTP resource server applies the same tool scopes. Operators can
+provision the TLS listener and run the [deployment probe](../MCP_SECURITY.md).
 
 ## Contract and compatibility
 

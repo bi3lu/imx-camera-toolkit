@@ -190,6 +190,7 @@ compare against that baseline.
   throttling, second-subject access and recovery alongside the camera,
   inference and preview metrics.
   Include control and preview authorization tests for any such tools shipped.
+  [TLS deployment and second-operator trial](MCP_SECURITY.md) ·
   [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
   [Remote audit and telemetry](mcp/remote-audit.md) ·
   [Remote Jetson trial](mcp/jetson-inference-validation.md#remote-http-admission-trial)
