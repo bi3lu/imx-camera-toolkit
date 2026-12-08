@@ -164,6 +164,33 @@ class CameraController:
             )
             return self._commit(settings)
 
+    def update_live_exposure(
+        self,
+        *,
+        exposure_us: int | None | object = UNSET,
+        gain: float | None | object = UNSET,
+        before_apply: RuntimeHandler,
+    ) -> CameraControlUpdate:
+        """Validate live exposure and gain and check admission under the state lock.
+
+        The callback receives the proposed transition, including no-ops, before
+        hardware access. Raising leaves settings and revision intact. A runtime
+        handler must be bound to the camera for live control.
+        """
+        with self._lock:
+            if self._runtime_handler is None:
+                raise RuntimeError("live control requires a runtime handler")
+            settings = replace(
+                self._settings,
+                exposure_us=(
+                    self._settings.exposure_us
+                    if exposure_us is UNSET
+                    else cast(int | None, exposure_us)
+                ),
+                gain=self._settings.gain if gain is UNSET else cast(float | None, gain),
+            )
+            return self._commit(settings, before_apply=before_apply)
+
     def set_exposure(self, exposure_us: int | None) -> CameraControlUpdate:
         """Set a fixed exposure or return exposure to Argus automatic control."""
         return self.update(exposure_us=exposure_us)
@@ -273,7 +300,9 @@ class CameraController:
         with self._lock:
             return self._commit(self.get_profile(name).settings)
 
-    def _commit(self, settings: CameraSettings) -> CameraControlUpdate:
+    def _commit(
+        self, settings: CameraSettings, *, before_apply: RuntimeHandler | None = None
+    ) -> CameraControlUpdate:
         """Validate, apply, and commit one settings transition under a lock."""
         source_properties = build_argus_control_properties(settings, self._capabilities)
         changed_fields = tuple(
@@ -295,6 +324,8 @@ class CameraController:
             )
             or manual_control_reset,
         )
+        if before_apply is not None:
+            before_apply(update)
         if changed_fields and self._runtime_handler is not None:
             self._runtime_handler(update)
         if changed_fields:

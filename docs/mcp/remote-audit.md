@@ -15,7 +15,7 @@ excluded from audit records.
 | `operation`, `tool` | Fixed operation category and a configured tool name if identified after authentication and subject admission. Unrecognized or uninspected names produce a null tool. |
 | `principal` | Pseudonym derived by keyed HMAC from the verified issuer and subject. Null before verification. Token and client ID changes preserve the pseudonym within an app instance. A new app instance uses a new random key. |
 | `stage`, `outcome` | Fixed request stage and terminal outcome. Outcomes cover completion, denial, invalid input, limits, timeout, cancellation and failure. SDK tool errors can appear in HTTP 200 responses. |
-| `event`, `control_fields`, `control_revision` | Request or control audit event. A successful control result includes allowlisted changed field names and the committed revision. |
+| `event`, `control_fields`, `control_revision` | Request or control audit event. A control intent lists requested fields permitted by the application. A successful control result includes allowlisted changed field names and the committed revision. |
 
 An operator can read `app.state.telemetry.snapshot()` from the serving asyncio
 loop. It exposes counts and duration sums and buckets by operation, configured
@@ -60,10 +60,9 @@ deployment.
 
 ## Control audit contract
 
-The current remote profile exposes read tools. The control integration can
-supply a local sink through `control_audit_sink` and call
-`app.state.telemetry.apply_control` inside the authorized SDK control handler,
-after tool and scope validation. The synchronous sink acknowledges a durable
+An embedded application enabling [live controls](README.md#remote-live-camera-controls)
+supplies a local sink through `control_audit_sink`. The authorized SDK handler
+records intent and outcome on the control worker. The synchronous sink acknowledges a durable
 record by returning or raises on failure. The controller callback validates
 and applies its transition atomically. The sink and controller must bound
 blocking time, and the sink must support its configured retention policy.

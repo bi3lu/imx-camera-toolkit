@@ -90,6 +90,12 @@ For JetPack 6 systems affected by the `nvarguscamerasrc` dynamic-range issue,
 the camera package applies live exposure and gain through the V4L2 sensor
 interface. Other supported properties continue through the Argus source.
 
+For live-only integrations, pass `allow_restart=False` to the CPU or GPU
+camera handler. A missing live backend then rejects the change under the
+camera lifecycle lock. The remote control adapter checks admission and the
+proposed restart flag under the controller state lock before the handler runs.
+See the [remote live control contract](../../../docs/mcp/README.md#remote-live-camera-controls).
+
 ## Configuration
 
 Default settings are documented in [config.yml](config.yml). The file is read

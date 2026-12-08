@@ -2,6 +2,98 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "IMX Camera Toolkit MCP tool contracts, version 1",
   "$defs": {
+    "LiveControlInput": {
+      "type": "object",
+      "properties": {
+        "camera_id": {
+          "const": "primary",
+          "default": "primary"
+        },
+        "controls": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "exposure_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 10000000
+            },
+            "gain": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "maximum": 1024
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "controls"
+      ],
+      "additionalProperties": false
+    },
+    "LiveControlResult": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "camera_id": {
+          "const": "primary"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "restart_required": {
+          "const": false
+        },
+        "outcome": {
+          "enum": [
+            "applied",
+            "unchanged"
+          ]
+        },
+        "settings": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "exposure_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 10000000
+            },
+            "gain": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "maximum": 1024
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schema_version",
+        "camera_id",
+        "revision",
+        "restart_required",
+        "outcome",
+        "settings"
+      ],
+      "additionalProperties": false
+    },
     "CameraInput": {
       "type": "object",
       "properties": {

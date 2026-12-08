@@ -1,7 +1,7 @@
 # MCP tool contracts
 
 The approved camera tool contracts target v0.9.0. The application-bound
-inference tools target v0.9.0. The control section describes a draft contract.
+inference tools target v0.9.0. Remote live controls target v0.9.2.
 The [remote OAuth ADR](../adr/ADR-mcp-remote-oauth.md) describes how the
 experimental HTTP resource server applies the same tool scopes. Operators can
 provision the TLS listener and run the [deployment probe](../MCP_SECURITY.md).
@@ -20,10 +20,11 @@ definitions to validate, the input validity, and the expected outcome kind.
 | `camera_snapshot` | `SnapshotInput` | `SnapshotMetadata` plus one JPEG |
 | `inference_status` | `InferenceStatusInput` | `InferenceStatus` |
 | `inference_latest` | `InferenceLatestInput` | `InferenceLatest` |
+| `camera_set_controls` | `LiveControlInput` | `LiveControlResult` |
 
 The camera ID is case-sensitive. Omitting it selects `primary`, the single
 registered camera. Explicit arguments must form an object. Unknown keys,
-explicit nulls, and coercion from booleans or strings are invalid. An omitted
+explicit nulls outside nullable control settings, and coercion from booleans or strings are invalid. An omitted
 arguments object is equivalent to `{}`. Schema defaults document what the
 server applies. All numeric values must be finite JSON numbers.
 The SDK-independent adapters validate decoded arguments before sampling the
@@ -452,14 +453,48 @@ epoch. A restart can reuse a frame sequence.
 equals the raw capture sequence. The existing bindings lack shared source,
 epoch, and acquisition identity between the JPEG and inference records.
 
-## Future camera controls
+## Remote live camera controls
 
-For `camera_set_controls`, the proposed input is `camera_id` and a
-nonempty `controls` object with an explicit, server-advertised allowlist of
-public settings fields. For example, `{"controls":{"exposure_us":5000}}`
-requests a fixed exposure in microseconds. Gain, if enabled, is linear.
-Reject unknown or disallowed settings, enforce types and per-camera ranges
-through `CameraController`, and reject operations requiring a restart in
-the initial control profile. A successful call reports the applied
-settings and controller revision. Control authorization and audit use the
-later release policy.
+The embedded remote server can expose `camera_set_controls` to an operator
+with the exact `mcp:camera:control` grant. The standalone deployment and stdio
+profiles expose read tools by default. To enable writes in an application,
+pass all three arguments to the internal `create_remote_app` factory:
+
+```python
+from imx_camera_toolkit._internal.mcp.control_adapter import ControlPolicy
+from imx_camera_toolkit._internal.mcp.remote_app import create_remote_app
+
+app = create_remote_app(
+    host,
+    oauth_config,
+    enabled_tools={"camera_status", "camera_set_controls"},
+    control_policy=ControlPolicy(controller, cooldown_ms=1000, exposure_us=(1000, 8000)),
+    control_audit_sink=record_durably,
+)
+```
+
+Bind the controller to the host's running primary camera. Configure its runtime
+handler to call `camera.apply_argus_properties(update.source_properties,
+restart_required=update.restart_required, allow_restart=False)`. Use a single
+controller for other writers so they share its revision and lock. The example
+range and interval illustrate application policy. Select sensor- and mode-specific
+bounds for the deployment. Supply a bounded synchronous sink that acknowledges
+durable local storage on return. See the [audit contract](remote-audit.md#control-audit-contract).
+
+`tools/list` advertises the permitted fields and their inclusive input ranges.
+For example, `{"camera_id":"primary","controls":{"exposure_us":5000}}` requests
+a fixed exposure in microseconds. The optional `gain` range uses linear units.
+Omitting a field preserves its value. An explicit `null` requests automatic
+control. Resetting a fixed value requires restart and returns `permission_denied`.
+An already automatic field accepts `null` as a no-op. Sensor mode and HDR are
+outside the live allowlist.
+
+The server admits one control call at a time across all principals. An admitted
+change consumes the configured cooldown even if hardware application fails.
+Repeated identical settings return `unchanged` without consuming the cooldown.
+A competing call can receive HTTP 429 or 503 at admission. A new change during
+the cooldown returns `rate_limited` with `retry_after_ms`. Successful replies
+contain the committed allowlisted settings, revision, outcome (`applied` or
+`unchanged`) and `restart_required: false`. Settings describe controller state.
+If the client disconnects during hardware application, reconcile the durable
+result by request ID before retrying.
