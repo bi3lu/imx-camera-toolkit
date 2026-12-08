@@ -1292,6 +1292,7 @@ class GpuCamera:
         properties: Sequence[str],
         *,
         restart_required: bool = False,
+        allow_restart: bool = True,
     ) -> None:
         """Apply safe Argus controls live or rebuild the complete NVMM graph."""
         normalized = normalize_argus_properties(properties)
@@ -1319,6 +1320,9 @@ class GpuCamera:
                 self._argus_properties = normalized
                 self._pipeline = new_pipeline
                 return
+
+            if not allow_restart:
+                raise CameraConfigurationError("live Argus control is unavailable")
 
         self.reconfigure_argus_properties(normalized)
 

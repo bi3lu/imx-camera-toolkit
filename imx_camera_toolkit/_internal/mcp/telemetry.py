@@ -94,14 +94,19 @@ def observe_tool_error(code: ErrorCode) -> None:
     """Classify a domain error without copying its payload or cause."""
     audit = current_audit.get()
     if audit is not None:
-        outcomes: dict[ErrorCode, AuditOutcome] = {
-            "permission_denied": "denied",
-            "rate_limited": "limited",
-            "payload_too_large": "limited",
-            "request_timeout": "timed_out",
-            "invalid_argument": "invalid",
-        }
-        audit.outcome = outcomes.get(code, "failed")
+        audit.outcome = _error_outcome(code)
+
+
+def _error_outcome(code: ErrorCode) -> AuditOutcome:
+    """Classify a sanitized tool failure for both audit records."""
+    outcomes: dict[ErrorCode, AuditOutcome] = {
+        "permission_denied": "denied",
+        "rate_limited": "limited",
+        "payload_too_large": "limited",
+        "request_timeout": "timed_out",
+        "invalid_argument": "invalid",
+    }
+    return outcomes.get(code, "failed")
 
 
 class _RemoteLogFilter(logging.Filter):
@@ -173,7 +178,7 @@ class _Timing:
 
 
 class RemoteTelemetry:
-    """Collect request telemetry on the remote app's single asyncio loop."""
+    """Collect event-loop request metrics and audit the single control worker."""
 
     duration_buckets_ms = _DURATION_BUCKETS_MS
 
@@ -239,7 +244,10 @@ class RemoteTelemetry:
         )
 
     def apply_control(
-        self, apply: Callable[[], CameraControlUpdate]
+        self,
+        apply: Callable[[], CameraControlUpdate],
+        *,
+        requested_fields: Collection[str] = (),
     ) -> CameraControlUpdate:
         """Audit an already authorized control transition before allowing mutation.
 
@@ -263,7 +271,13 @@ class RemoteTelemetry:
         ):
             raise MCPError("internal_error")
 
-        intent = replace(audit.event("completed"), event="control_intent")
+        intent = replace(
+            audit.event("completed"),
+            event="control_intent",
+            control_fields=tuple(
+                name for name in _CONTROL_FIELDS if name in requested_fields
+            ),
+        )
         try:
             sink(intent)
         except Exception:
@@ -272,6 +286,12 @@ class RemoteTelemetry:
 
         try:
             update = apply()
+        except MCPError as error:
+            outcome = _error_outcome(error.code)
+            self._control_result(
+                sink, replace(audit.event(outcome), event="control_result")
+            )
+            raise
         except BaseException:
             self._control_result(
                 sink, replace(audit.event("failed"), event="control_result")

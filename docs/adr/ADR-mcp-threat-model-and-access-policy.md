@@ -60,7 +60,7 @@ cannot select a grant set in request arguments or protocol metadata.
 | `camera_snapshot` | `mcp:snapshot:read` | Deny | Allow | Deny | Deny | Deny | v0.9.0 |
 | `inference_status` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
 | `inference_latest` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
-| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.0 |
+| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.2 |
 | `preview_get_url` | `mcp:preview:read` | Deny | Deny | Deny | Deny | Deny | Conditional |
 
 Each named profile above has `mcp:camera:status`. Vision adds

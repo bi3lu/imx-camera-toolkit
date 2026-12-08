@@ -99,6 +99,7 @@ class MCPHost:
             else None
         )
         self._mapping: asyncio.Future[InferencePayload] | None = None
+        self._control: asyncio.Task[dict[str, object]] | None = None
         self._entered = False
         self._accepting = False
         self._snapshots: dict[asyncio.Task[CameraSnapshot], bool] = {}
@@ -327,6 +328,26 @@ class MCPHost:
             self._cancel_snapshot(task)
             raise
 
+    async def apply_control(
+        self, apply: Callable[[], dict[str, object]], track_work: TrackWork
+    ) -> dict[str, object]:
+        """Retain the audited worker and its camera slot through disconnect."""
+        self._require_running()
+        if self._control is not None and not self._control.done():
+            raise MCPError("rate_limited")
+        task = asyncio.create_task(asyncio.to_thread(apply))
+        self._control = task
+        track_work(task)
+        task.add_done_callback(self._forget_control)
+        return await asyncio.shield(task)
+
+    def _forget_control(self, task: asyncio.Task[dict[str, object]]) -> None:
+        """Observe detached failures and release the completed worker."""
+        if self._control is task:
+            self._control = None
+        if not task.cancelled():
+            task.exception()
+
     async def aclose(self) -> None:
         """Close admission, cancel snapshot waits and drain active mapping.
 
@@ -366,6 +387,9 @@ class MCPHost:
 
         if self._mapping is not None:
             await asyncio.gather(self._mapping, return_exceptions=True)
+
+        if self._control is not None:
+            await asyncio.gather(self._control, return_exceptions=True)
 
         if self._mapping_executor is not None:
             self._mapping_executor.shutdown()

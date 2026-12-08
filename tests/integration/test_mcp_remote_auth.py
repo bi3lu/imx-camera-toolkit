@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
@@ -22,6 +22,7 @@ import pytest
 from imx_camera_toolkit import CameraStats
 from imx_camera_toolkit._internal.mcp.camera_adapter import CameraReadAdapter
 from imx_camera_toolkit._internal.mcp.contracts import CameraSnapshot, SnapshotMetadata
+from imx_camera_toolkit._internal.mcp.control_adapter import CONTROL_TOOL, ControlPolicy
 from imx_camera_toolkit._internal.mcp.errors import MCPError
 from imx_camera_toolkit._internal.mcp.host import MCPHost
 from imx_camera_toolkit._internal.mcp.inference_adapter import InferenceReadAdapter
@@ -35,7 +36,8 @@ from imx_camera_toolkit._internal.mcp.remote_limits import (
     RemoteAdmission,
 )
 from imx_camera_toolkit._internal.mcp.snapshot_adapter import CameraSnapshotAdapter
-from imx_camera_toolkit._internal.mcp.telemetry import RemoteTelemetry
+from imx_camera_toolkit._internal.mcp.telemetry import AuditEvent, RemoteTelemetry
+from imx_camera_toolkit.camera_control import CameraController
 from imx_camera_toolkit.inference import InferenceResult
 
 pytest.importorskip("mcp")
@@ -134,6 +136,8 @@ async def _running_app(
     issuer: IssuerFixture,
     host: MCPHost,
     *,
+    control_policy: ControlPolicy | None = None,
+    audit_sink: Callable[[AuditEvent], None] | None = None,
     tools: Collection[str] = (
         "camera_status",
         "camera_capabilities",
@@ -152,7 +156,13 @@ async def _running_app(
             Limits=httpx2.Limits,
         ),
     )
-    app = remote_app.create_remote_app(host, _config(), enabled_tools=tools)
+    app = remote_app.create_remote_app(
+        host,
+        _config(),
+        enabled_tools=tools,
+        control_policy=control_policy,
+        control_audit_sink=audit_sink,
+    )
     async with app.router.lifespan_context(app):
         yield app
 
@@ -179,6 +189,7 @@ def _rpc_request(
     *,
     credential: str | None = None,
     tool: str | None = None,
+    arguments: dict[str, object] | None = None,
 ) -> httpx2.Request:
     """Build a current-revision MCP request for the HTTP or raw ASGI tests."""
     headers = {**_HEADERS, "MCP-Method": method}
@@ -199,7 +210,11 @@ def _rpc_request(
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
                 },
-                **({"name": tool, "arguments": {}} if tool is not None else {}),
+                **(
+                    {"name": tool, "arguments": arguments or {}}
+                    if tool is not None
+                    else {}
+                ),
             },
         },
     )
@@ -975,3 +990,100 @@ def test_remote_audit_redacts_request_result_and_failure(
 
     with caplog.at_level(logging.DEBUG):
         asyncio.run(asyncio.wait_for(check(), 5))
+
+
+def test_remote_live_control_authorization_and_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforce discovery, grant and write policy through the real SDK route."""
+
+    async def check() -> None:
+        issuer = IssuerFixture()
+        issuer.reply("operator", scope="mcp:camera:control")
+        issuer.reply("observer", scope=_OBSERVER)
+        host = MCPHost(
+            CameraReadAdapter(CameraFixture(), backend="cpu"),
+            CameraSnapshotAdapter(None),
+        )
+        events: list[AuditEvent] = []
+        controller = CameraController(runtime_handler=lambda update: None)
+        policy = ControlPolicy(controller, 60000, gain=(1, 8))
+        with pytest.raises(ValueError):
+            remote_app.create_remote_app(
+                host, _config(), enabled_tools=[CONTROL_TOOL], control_policy=policy
+            )
+        with pytest.raises(ValueError):
+            sdk_server.create_camera_server(host, enabled_tools=[CONTROL_TOOL])
+        async with (
+            _running_app(
+                monkeypatch,
+                issuer,
+                host,
+                tools=[CONTROL_TOOL],
+                control_policy=policy,
+                audit_sink=events.append,
+            ) as app,
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url=_RESOURCE
+            ) as client,
+        ):
+            listed = await _rpc(client, "tools/list", credential="observer")
+            assert listed.json()["result"]["tools"] == []
+            denied = await _rpc(
+                client, "tools/call", credential="observer", tool=CONTROL_TOOL
+            )
+            assert denied.status_code == 403 and not events
+            listed = await _rpc(client, "tools/list", credential="operator")
+            (tool,) = listed.json()["result"]["tools"]
+            assert tool["name"] == CONTROL_TOOL
+            assert set(tool["inputSchema"]["properties"]["controls"]["properties"]) == {
+                "gain"
+            }
+            cases: list[tuple[dict[str, object], str]] = [
+                ({"gain": 2}, "applied"),
+                ({"gain": 2}, "unchanged"),
+                ({"gain": None}, "permission_denied"),
+                ({"gain": 3}, "rate_limited"),
+                ({"exposure_us": 10}, "invalid_argument"),
+            ]
+            for values, expected in cases:
+                response = await client.send(
+                    _rpc_request(
+                        "tools/call",
+                        credential="operator",
+                        tool=CONTROL_TOOL,
+                        arguments={"controls": values},
+                    )
+                )
+                result = response.json()["result"]
+                if result["isError"]:
+                    assert json.loads(result["content"][0]["text"])["code"] == expected
+                else:
+                    assert result["structuredContent"] == {
+                        "camera_id": "primary",
+                        "schema_version": 1,
+                        "outcome": expected,
+                        "settings": {"gain": 2},
+                        "restart_required": False,
+                        "revision": 1,
+                    }
+                intent, final = events[-2:]
+                assert intent.control_fields == (("gain",) if "gain" in values else ())
+                assert intent.principal and intent.principal == final.principal
+                assert (
+                    intent.request_id
+                    == final.request_id
+                    == response.headers["x-request-id"]
+                )
+            assert [event.outcome for event in events[1::2]] == [
+                "completed",
+                "completed",
+                "denied",
+                "limited",
+                "invalid",
+            ]
+            assert events[1].control_fields == ("gain",)
+            assert events[3].control_fields == ()
+            assert controller.revision == 1
+
+    asyncio.run(asyncio.wait_for(check(), 5))

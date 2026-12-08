@@ -42,7 +42,7 @@ reports the new state. An issuer outage or unusable response returns HTTP
 
 Discovery and dispatch share one enabled-tool grant table. The basic
 challenge requests `mcp:camera:status` when an observer tool is enabled.
-Snapshot and inference require their own exact grants. Both listing and
+Snapshot, inference and live controls require their own exact grants. Both listing and
 direct calls apply the grants for that request. An HTTP `403` for an enabled
 tool includes `insufficient_scope`, the tool's required grant, and the
 metadata URI. Missing or invalid bearers receive `401` with the metadata URI.
