@@ -194,3 +194,24 @@ compare against that baseline.
   [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
   [Remote audit and telemetry](mcp/remote-audit.md) ·
   [Remote Jetson trial](mcp/jetson-inference-validation.md#remote-http-admission-trial)
+
+### Optional remote live controls on Jetson
+
+- On the physical target, select a fixed exposure in microseconds and linear
+  gain approved for the active sensor at 1280×720 and 30 FPS. Set
+  `IMX_CAMERA_SENSOR`, `IMX_CAMERA_SENSOR_ID`, `IMX_MCP_TEST_EXPOSURE_US` and
+  `IMX_MCP_TEST_GAIN`. Run the following in the JetPack environment:
+
+  ```bash
+  uv run --frozen --extra mcp --group dev pytest -m hardware --no-cov \
+    tests/hardware/test_mcp_jetson.py::test_live_controls_preserve_shared_capture
+  ```
+
+- Record sensor, JetPack/L4T, active mode, power mode, control values and
+  result. Verify exposure and gain on the sensor, continued raw and JPEG
+  delivery, stable recovery count and a rejected reset. Reopen the camera and
+  confirm normal automatic operation after the trial.
+- With the deployed issuer and TLS proxy, repeat the operator call, no-op,
+  rejected reset and observer denial while the application's consumers run.
+  Correlate the committed revision and field names with the durable audit
+  result. See the [control contract](mcp/README.md#remote-live-camera-controls).
