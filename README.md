@@ -4,10 +4,10 @@
 <img
   src="https://raw.githubusercontent.com/bi3lu/imx-camera-toolkit/main/assets/imx-camera-toolkit-logo.png"
   alt="IMX Camera Toolkit logo"
-  width="160"
+  width="200"
 />
 
-<h1>IMX Camera Toolkit</h1>
+<h1 style="margin-top: -2.2rem;">IMX Camera Toolkit</h1>
 
 <p>
   High-performance camera toolkit for NVIDIA Jetson
