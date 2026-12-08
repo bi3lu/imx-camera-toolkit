@@ -1,0 +1,25 @@
+[Unit]
+Description=Read-only MCP camera resource
+After=network-online.target nvargus-daemon.service
+
+[Service]
+User=imx-mcp
+Group=mcp-proxy
+SupplementaryGroups=video
+RuntimeDirectory=imx-mcp
+RuntimeDirectoryMode=0750
+UMask=0077
+EnvironmentFile=/etc/imx-mcp/resource.env
+LoadCredential=introspection-secret:/etc/imx-mcp/introspection-secret
+ExecStart=/opt/imx-camera-toolkit/.venv/bin/uvicorn imx_camera_toolkit._internal.mcp.deployment:create_app --factory --uds /run/imx-mcp/backend.sock --workers 1 --lifespan on --no-proxy-headers --no-access-log --ws none
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+LimitNOFILE=512
+TasksMax=128
+MemoryMax=1G
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
