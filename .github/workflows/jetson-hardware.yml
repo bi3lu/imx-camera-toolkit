@@ -37,6 +37,7 @@ permissions:
 jobs:
   hardware:
     name: Camera, TensorRT, and production preview
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, Linux, ARM64, jetson]
     timeout-minutes: 45
     env:
@@ -52,6 +53,12 @@ jobs:
         with:
           version: "0.11.14"
           enable-cache: true
+      - name: Start candidate evidence record
+        run: |
+          evidence_dir=$(mktemp -d "$RUNNER_TEMP/jetson-evidence.XXXXXX")
+          echo "EVIDENCE_DIR=$evidence_dir" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence_dir/revision.txt"
+          test "$(cat "$evidence_dir/revision.txt")" = "$GITHUB_SHA"
       - name: Verify runner model and Jetson tools
         run: |
           if [ -z "$IMX_TENSORRT_ONNX" ]; then
@@ -67,40 +74,63 @@ jobs:
             videoconvert appsink hlssink2
       - name: Create environment with JetPack system packages
         run: |
-          uv venv --system-site-packages --allow-existing .venv
-          uv sync --extra production-preview --extra tensorrt-test --group dev --frozen
-      - name: Build NvBufSurface and CUDA interop
-        run: uv run imx-camera-build-interop
-      - name: Run physical camera and encoder tests
-        run: uv run pytest -m hardware tests/hardware
-      - name: Run WebRTC peer roundtrip
-        run: uv run pytest tests/integration/test_gstreamer_webrtc_roundtrip.py
-      - name: Compare TensorRT and ONNX Runtime outputs
-        run: uv run pytest tests/integration/test_tensorrt_onnx_parity.py
+          uv venv --python /usr/bin/python3 --system-site-packages --allow-existing .venv
+          uv sync --extra mcp --extra production-preview --extra tensorrt-test --group dev --frozen
       - name: Record Jetson release metadata
         run: |
-          mkdir -p release-evidence
-          nvpmodel -q > release-evidence/nvpmodel.txt 2>&1
-          jetson_clocks --show > release-evidence/jetson-clocks.txt 2>&1
-          cat /etc/nv_tegra_release > release-evidence/jetson-linux.txt
+          uv run --no-sync python -VV > "$EVIDENCE_DIR/python.txt"
+          nvpmodel -q > "$EVIDENCE_DIR"/nvpmodel.txt 2>&1
+          jetson_clocks --show > "$EVIDENCE_DIR"/jetson-clocks.txt 2>&1
+          cat /etc/nv_tegra_release > "$EVIDENCE_DIR"/jetson-linux.txt
           grep -H . /sys/devices/virtual/thermal/thermal_zone*/type \
             /sys/devices/virtual/thermal/thermal_zone*/temp \
-            > release-evidence/cooling.txt
-          sha256sum "$IMX_TENSORRT_ONNX" > release-evidence/model.sha256
-          uv run python -c "import tensorrt; print(tensorrt.__version__)" \
-            > release-evidence/tensorrt-version.txt
+            > "$EVIDENCE_DIR"/cooling.txt
+          sha256sum "$IMX_TENSORRT_ONNX" > "$EVIDENCE_DIR"/model.sha256
+          uv run --no-sync python -c "import tensorrt; print(tensorrt.__version__)" \
+            > "$EVIDENCE_DIR"/tensorrt-version.txt
           printf 'sensor=%s\nsensor_id=%s\n' \
             "$IMX_CAMERA_SENSOR" "$IMX_CAMERA_SENSOR_ID" \
-            > release-evidence/camera.txt
+            > "$EVIDENCE_DIR"/camera.txt
+      - name: Build NvBufSurface and CUDA interop
+        run: uv run --no-sync imx-camera-build-interop
+      - name: Run physical camera and encoder tests
+        run: |
+          uv run --no-sync python -c "from imx_camera_toolkit._internal.mcp import require_sdk_version; require_sdk_version()"
+          uv run --no-sync pytest -m hardware tests/hardware \
+            --junitxml="$EVIDENCE_DIR/hardware.xml" -o junit_logging=out
+      - name: Run WebRTC peer roundtrip
+        run: uv run --no-sync pytest tests/integration/test_gstreamer_webrtc_roundtrip.py --junitxml="$EVIDENCE_DIR/webrtc.xml"
+      - name: Compare TensorRT and ONNX Runtime outputs
+        run: uv run --no-sync pytest tests/integration/test_tensorrt_onnx_parity.py --junitxml="$EVIDENCE_DIR/parity.xml"
       - name: Record 720p and 1080p resource report
         run: |
-          uv run imx-camera benchmark jetson --resolution all --backend all \
-            --frames 300 --fps 30 --json \
-            > release-evidence/benchmark.json
+          uv run --no-sync python - <<'PY'
+          import io
+          import json
+          import os
+          from contextlib import redirect_stdout
+          from pathlib import Path
+          from imx_camera_toolkit._internal.cli import main
+
+          # Argus writes to fd 1. Capture only the CLI's Python output.
+          output = io.StringIO()
+          with redirect_stdout(output):
+              status = main(["benchmark", "jetson", "--resolution", "all", "--backend", "all",
+                             "--sensor-id", os.environ["IMX_CAMERA_SENSOR_ID"],
+                             "--frames", "300", "--fps", "30", "--json"])
+          if status:
+              raise SystemExit(status)
+          rows = json.loads(output.getvalue())
+          expected = {(backend, width, height) for backend in ("cpu", "gpu")
+                      for width, height in ((1280, 720), (1920, 1080))}
+          if {(r["backend"], r["width"], r["height"]) for r in rows} != expected:
+              raise SystemExit("incomplete capture benchmark matrix")
+          (Path(os.environ["EVIDENCE_DIR"]) / "benchmark.json").write_text(output.getvalue())
+          PY
       - name: Archive Jetson release evidence
-        if: always()
+        if: always() && env.EVIDENCE_DIR != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: jetson-validation-${{ inputs.sensor || vars.JETSON_SENSOR || 'IMX219' }}-${{ github.sha }}
-          path: release-evidence
+          path: ${{ env.EVIDENCE_DIR }}
           if-no-files-found: error
