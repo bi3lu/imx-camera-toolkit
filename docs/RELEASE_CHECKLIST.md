@@ -26,7 +26,7 @@ uv export --all-extras --format cyclonedx1.5 --frozen \
 ## Jetson gate
 
 Run the `Jetson hardware validation` GitHub Actions workflow on a self-hosted
-runner labeled `jetson`. Manual runs select the connected IMX219 or IMX477 and
+runner labeled `jetson`. Manual and scheduled runs use the trusted default branch. Manual runs select the connected IMX219 or IMX477 and
 provide a local ONNX model path. The weekly trusted-branch run reads
 `JETSON_SENSOR`, `JETSON_SENSOR_ID`, `JETSON_ONNX_MODEL_PATH`, and
 `JETSON_BENCHMARK_SECONDS` repository variables. The workflow must verify:
@@ -46,7 +46,7 @@ Keep this runner dedicated and preferably ephemeral or reset between jobs. It
 must not hold deploy keys, release credentials, or unrelated private data: the
 workflow executes repository code directly on physical hardware and must never
 run automatically for untrusted pull requests. The scheduled run executes only
-the repository default branch.
+the repository default branch. Restrict runner access to this trusted workflow and ref in the runner group settings.
 
 Archive the benchmark together with `nvpmodel -q`, `jetson_clocks --show`,
 JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
@@ -81,6 +81,16 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 - Never publish or share cached TensorRT `.engine` files as portable assets.
 
 ## MCP release gates
+
+Record the full candidate SHA, workflow run links, artifact hashes, date and reviewer for each stage. List every skipped, failed or deferred check with its reason and affected configuration. The release maintainer signs off each advertised profile against evidence from the same revision.
+
+| Stage | Required candidate evidence and approval |
+| --- | --- |
+| Local stdio | Attach Quality's six host reports (core and MCP on Python 3.10–3.12), passing lint, typing, CodeQL and dependency audit, and the tested wheel, sdist and CycloneDX SBOM. The hardware operator confirms the packaged camera smoke and independent client results on the named board and sensor. Pending physical evidence blocks a verified Jetson row. |
+| Cached inference | Attach operator-model parity, matched baseline/loaded trial JSON, overload recovery and a 1–2 hour soak with RSS and capture counters. The operator records the model, runtime, power mode and cooling. Missing or failed trials block performance and sustained-operation claims for that configuration. |
+| Remote HTTP | The deployment operator and security reviewer approve the actual issuer, second-machine TLS client, subject isolation, audit and limits using the remote procedure below. Keep remote deployment unverified until the signed-off report and physical trials are available. |
+
+The Jetson artifact includes the checked-out SHA, hardware metadata, JUnit reports with skip reasons and a standalone four-row capture benchmark JSON on a successful run. Review partial uploads alongside the job result. Run the longer inference and remote procedures separately and attach their JSON to the same candidate record.
 
 - Review the [compatibility matrix](MCP_COMPATIBILITY.md) against the candidate and refresh the evidence required by the [release policy](adr/ADR-mcp-release-policy.md).
 
