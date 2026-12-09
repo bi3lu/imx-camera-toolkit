@@ -9,6 +9,7 @@ guide when choosing between CPU, GPU, MJPEG, WebRTC, and HLS paths.
 | [GPU Camera and YOLO deployment guide](GPU_CAMERA_YOLO_GUIDE.md) | Application and deployment engineers | Prepare JetPack 6.2.3, validate an IMX sensor, export YOLO, build CUDA interop, run the GPU-first example, and deploy it in field mode. |
 | [CPU, GPU, and browser mode guide](GPU_PATH_GUIDE.md) | Developers and architects | Select the correct memory path and understand TensorRT cache, browser transport, and benchmark contracts. |
 | [CPU/GPU release checklist](RELEASE_CHECKLIST.md) | Maintainers | Run host, Jetson, packaging, security, and release gates. |
+| [MCP compatibility matrix](MCP_COMPATIBILITY.md) | Operators and client integrators | Choose a tested interpreter, client and Jetson configuration. |
 | [Local MCP camera observer guide](MCP_GUIDE.md) | Client integrators | Use the example to read camera status and save a JPEG over local stdio. |
 | [Embedded TensorRT and MCP example](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) | Application integrators | Run mapped inference and browser preview from one Jetson capture. |
 | [MCP Python SDK runtime ADR](adr/ADR-mcp-python-sdk-runtime.md) | Maintainers | Review the selected runtime and reproduce the SDK comparison. |
