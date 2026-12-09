@@ -118,6 +118,17 @@ configure retention and expiry for the backend's JSON audit events. Inspect
 proxy, backend, gateway and collector logs using synthetic canaries before
 enabling production traffic. [Audit and retention](mcp/remote-audit.md)
 
+## Opening the production preview
+
+Open the operator-provided HTTPS preview root (`/`) in the system browser.
+A fresh browser session shows the field-mode login page. Enter a preview
+service token with `stream:read` there. The page exchanges it at
+`POST /auth/session` for a session-only HttpOnly cookie. A browser with a
+valid preview session can reuse it on that origin. The preview service checks
+the session for WebRTC signaling and HLS playlists and segments. Keep the
+preview token in the viewer login flow and the MCP access token in the MCP
+client. [Preview URL discovery decision](adr/ADR-mcp-threat-model-and-access-policy.md#preview-url-discovery-decision)
+
 Keep the existing preview hostname, TLS routing, field-mode login and session
 cookies on the preview service. Verify unauthenticated media denial, authorized
 login, first decoded frame and continued playback during the MCP trial on a
