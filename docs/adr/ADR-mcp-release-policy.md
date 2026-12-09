@@ -9,4 +9,6 @@
 | JetPack/L4T, interpreter, sensor or capture backend | Record board, image, Python, sensor/ID, mode, resolution and FPS. Repeat physical capture, capabilities, snapshot timing and payload checks on the advertised backend. Record expected rejections and the matched performance trials. |
 | Inference or remote deployment | Add feature-specific rows after the applicable parity, sustained-load and soak gates or authenticated second-machine TLS and isolation gates pass. Link the candidate's report and record skips and failures. |
 
+For a sustained inference claim, require a completed 1–2 hour soak on the advertised profile alongside the matched performance trials. Archive the raw JSON and review capture continuity, RSS growth and worker failures. A shorter run or a different revision leaves that claim pending. For remote support, require deployment operator and security reviewer approval of the tested issuer and TLS configuration.
+
 The release maintainer updates the matrix alongside the affected guide and candidate checklist. [Packaged and physical release checks](../RELEASE_CHECKLIST.md#mcp-release-gates)
