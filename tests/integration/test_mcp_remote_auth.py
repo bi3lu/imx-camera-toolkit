@@ -337,6 +337,17 @@ def test_remote_denials_and_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
                     client, "tools/call", credential="observer", tool="camera_status"
                 )
             ).status_code == 200
+            issuer.reply("observer", scope=_SNAPSHOT)
+            reduced = await _rpc(client, "tools/list", credential="observer")
+            assert [item["name"] for item in reduced.json()["result"]["tools"]] == [
+                "camera_snapshot"
+            ]
+            assert (
+                await _rpc(
+                    client, "tools/call", credential="observer", tool="camera_status"
+                )
+            ).status_code == 403
+            assert camera.stats_reads == 1
             issuer.replies["observer"] = httpx2.Response(200, json={"active": False})
             assert (
                 await _rpc(client, "tools/list", credential="observer")
