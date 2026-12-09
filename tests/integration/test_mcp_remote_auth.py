@@ -286,6 +286,7 @@ def test_remote_denials_and_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
         }
         for token, claims in invalid.items():
             issuer.reply(token, **({"scope": _OBSERVER} | claims))
+        issuer.reply("preview", scope="mcp:preview:read")
         issuer.reply("admin", scope="admin camera:read stream:read")
         issuer.reply("observer", scope=_OBSERVER)
         issuer.reply("snapshot", scope=_SNAPSHOT, aud=[_RESOURCE])
@@ -307,12 +308,20 @@ def test_remote_denials_and_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
                 assert 'error="invalid_token"' in denied.headers["www-authenticate"]
                 assert denied.headers["cache-control"] == "no-store"
 
-            for token, expected in (("admin", []), ("snapshot", ["camera_snapshot"])):
+            for token, expected in (
+                ("admin", []),
+                ("preview", []),
+                ("snapshot", ["camera_snapshot"]),
+            ):
                 visible = await _rpc(client, "tools/list", credential=token)
                 assert visible.status_code == 200, visible.text
                 assert [
                     item["name"] for item in visible.json()["result"]["tools"]
                 ] == expected
+            unknown = await _rpc(
+                client, "tools/call", credential="preview", tool="preview_get_url"
+            )
+            assert unknown.json()["error"]["code"] == -32602
             denied = await _rpc(
                 client, "tools/call", credential="snapshot", tool="camera_status"
             )
