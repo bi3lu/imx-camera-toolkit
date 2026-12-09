@@ -548,8 +548,8 @@ hooks = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", marker = "extra == 'mcp'", specifier = ">=4.9,<5.0" },
-    { name = "cryptography", marker = "extra == 'model-security'", specifier = ">=50.0,<51" },
-    { name = "cryptography", marker = "extra == 'tensorrt-test'", specifier = ">=50.0,<51" },
+    { name = "cryptography", marker = "extra == 'model-security'", specifier = ">=50.0,<52" },
+    { name = "cryptography", marker = "extra == 'tensorrt-test'", specifier = ">=50.0,<52" },
     { name = "fastapi", marker = "extra == 'preview'", specifier = ">=0.116,<1.0" },
     { name = "fastapi", marker = "extra == 'production-preview'", specifier = ">=0.116,<1.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "==2.3.0" },
@@ -569,7 +569,7 @@ provides-extras = ["preview", "production-preview", "mcp", "tensorrt", "tensorrt
 [package.metadata.requires-dev]
 dev = [
     { name = "black", specifier = ">=26.10.1,<27.0" },
-    { name = "cryptography", specifier = ">=50.0,<51" },
+    { name = "cryptography", specifier = ">=50.0,<52" },
     { name = "httpx", specifier = ">=0.28,<1.0" },
     { name = "mypy", specifier = ">=1.15,<3.0" },
     { name = "pytest", specifier = ">=9.0.3,<10.0" },
