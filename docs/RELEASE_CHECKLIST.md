@@ -82,6 +82,8 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 
 ## MCP release gates
 
+- Review the [compatibility matrix](MCP_COMPATIBILITY.md) against the candidate and refresh the evidence required by the [release policy](adr/ADR-mcp-release-policy.md).
+
 The [November 25, 2026 Jetson run](mcp/jetson-validation.md) passed the
 packaged CPU smoke, SDK and native coexistence, local protocol and client
 checks, CPU/GPU capabilities, shared ownership, JPEG timing and matched
