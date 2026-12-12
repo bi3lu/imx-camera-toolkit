@@ -14,8 +14,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock, get_ident
+from threading import Event, Lock, get_ident
 from time import monotonic_ns, process_time
+from typing import Any
 
 from anyio import create_task_group, fail_after
 
@@ -56,6 +57,7 @@ class Trial:
     preview: bool = False
     mcp: bool = False
     height: int = 720
+    recover_capture: bool = False
 
     def camera_config(self, sensor_id: int) -> CameraConfig:
         """Keep capture and publication settings identical across a pair."""
@@ -203,6 +205,7 @@ def resources() -> dict[str, object]:
             continue
     return {
         "rss_kib": rss,
+        "threads": len(list(Path("/proc/self/task").iterdir())),
         "fd_count": len(list(Path("/proc/self/fd").iterdir())),
         "thermal": thermal,
     }
@@ -216,6 +219,21 @@ async def measure(
     preview: ProductionPreviewServer | None,
 ) -> None:
     """Sample one synchronized interval and write JSON even with native log output."""
+    if isinstance(camera, RecoveringCamera):
+        with fail_after(30):
+            while not (directory / "inject").exists():
+                await asyncio.sleep(0.02)
+            initial = camera.stats().recovery_count
+            camera.inject_failure.set()
+            while camera.stats().recovery_count == initial:
+                await asyncio.sleep(0.02)
+            number, _ = await asyncio.to_thread(camera.wait_for_jpeg, 0, timeout=1)
+            following, jpeg = await asyncio.to_thread(
+                camera.wait_for_jpeg, number, timeout=3
+            )
+            assert jpeg and following > number
+            (directory / "recovered").touch()
+
     while not (directory / "start.json").exists():
         await asyncio.sleep(0.02)
     start, stop = json.loads((directory / "start.json").read_text())
@@ -284,6 +302,22 @@ async def measure(
     temporary.replace(directory / "window.json")
 
 
+class RecoveringCamera(Camera):
+    """Inject one capture-loop failure and reopen the physical backend normally."""
+
+    def __init__(self, config: CameraConfig) -> None:
+        """Arm the fault only when the connected test client requests it."""
+        super().__init__(config)
+        self.inject_failure = Event()
+
+    def _process_frame(self, frame: Any) -> Any:
+        """Fail once before publishing the next physical BGR frame."""
+        if self.inject_failure.is_set():
+            self.inject_failure.clear()
+            raise RuntimeError("controlled soak capture failure")
+        return super()._process_frame(frame)
+
+
 async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
     """Use one camera for the window and close consumers before capture."""
     from examples.mcp_inference_app import _http_preview, map_tensor_metadata
@@ -291,7 +325,7 @@ async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
     config = trial.camera_config(int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")))
     camera: Camera | GpuCamera
     if trial.backend == "cpu":
-        camera = Camera(config)
+        camera = RecoveringCamera(config) if trial.recover_capture else Camera(config)
     else:
         video = (
             VideoEncoderConfig(

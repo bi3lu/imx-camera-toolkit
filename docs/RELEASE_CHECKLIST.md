@@ -87,6 +87,7 @@ Record the full candidate SHA, workflow run links, artifact hashes, date and rev
 | Stage | Required candidate evidence and approval |
 | --- | --- |
 | Local stdio | Attach Quality's six host reports (core and MCP on Python 3.10–3.12), passing lint, typing, CodeQL and dependency audit, and the tested wheel, sdist and CycloneDX SBOM. The hardware operator confirms the packaged camera smoke and independent client results on the named board and sensor. Pending physical evidence blocks a verified Jetson row. |
+| Local MCP recovery | Archive six completed sessions, the control windows and cleanup results from the [physical reconnect soak](mcp/reconnect-soak.md). Review resource trends and recovery deadlines on the release candidate. |
 | Cached inference | Attach operator-model parity, matched baseline/loaded trial JSON, overload recovery and a 1–2 hour soak with RSS and capture counters. The operator records the model, runtime, power mode and cooling. Missing or failed trials block performance and sustained-operation claims for that configuration. |
 | Remote HTTP | The deployment operator and security reviewer approve the actual issuer, second-machine TLS client, subject isolation, audit and limits using the remote procedure below. Keep remote deployment unverified until the signed-off report and physical trials are available. |
 
