@@ -94,6 +94,8 @@ The Jetson artifact includes the checked-out SHA, hardware metadata, JUnit repor
 
 - Review the [compatibility matrix](MCP_COMPATIBILITY.md) against the candidate and refresh the evidence required by the [release policy](adr/ADR-mcp-release-policy.md).
 
+- Before publishing a [README recording](mcp/local-demo.md#record-the-release-candidate), check the visible scene and metadata against the approved take and obtain maintainer approval. Include inference footage only after its physical gate passes.
+
 The [November 25, 2026 Jetson run](mcp/jetson-validation.md) passed the
 packaged CPU smoke, SDK and native coexistence, local protocol and client
 checks, CPU/GPU capabilities, shared ownership, JPEG timing and matched
