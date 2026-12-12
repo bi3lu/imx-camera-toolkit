@@ -15,6 +15,7 @@ guide when choosing between CPU, GPU, MJPEG, WebRTC, and HLS paths.
 | [Embedded TensorRT and MCP example](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) | Application integrators | Run mapped inference and browser preview from one Jetson capture. |
 | [MCP Python SDK runtime ADR](adr/ADR-mcp-python-sdk-runtime.md) | Maintainers | Review the selected runtime and reproduce the SDK comparison. |
 | [Local MCP validation on Jetson](mcp/jetson-validation.md) | Maintainers and client integrators | Review physical runtime evidence, the matched benchmarks and outstanding release checks. |
+| [Local MCP reconnect soak](mcp/reconnect-soak.md) | Release maintainers | Measure capture recovery, repeated client cleanup and resource growth. |
 | [Jetson MCP inference validation](mcp/jetson-inference-validation.md) | Maintainers | Run TensorRT parity, the shared demo, matched performance trials, and the soak check. |
 | [MCP tool contracts](mcp/README.md) | Adapter and transport developers | Implement the camera tools against shared schemas and fixtures. |
 | [Local MCP installation and launch](mcp/README.md#local-stdio-launch) | Client integrators | Install the optional runtime and configure the local stdio command. |
