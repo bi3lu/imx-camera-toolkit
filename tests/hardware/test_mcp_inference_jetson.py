@@ -314,6 +314,8 @@ async def run_trial(
     calls: dict[str, list[tuple[float, str]]] = {}
     reader = None
     after_overload = None
+    recovery_ms = None
+    launched = monotonic_ns()
     try:
         async with AsyncExitStack() as stack:
             client = None
@@ -334,6 +336,18 @@ async def run_trial(
                 await stack.enter_async_context(baseline_process(command, directory))
 
             ready = await wait_file(directory / "ready.json", 240)
+            ready_ms = (monotonic_ns() - launched) / 1e6
+            if trial.recover_capture:
+                assert client is not None
+                with fail_after(15):
+                    triggered = monotonic_ns()
+                    (directory / "inject").touch()
+                    while not (directory / "recovered").exists():
+                        await asyncio.sleep(0.02)
+                    await timed_call(client, "camera_snapshot", calls)
+                    assert calls["camera_snapshot"][-1][1] == "ok"
+                    recovery_ms = (monotonic_ns() - triggered) / 1e6
+                    calls.clear()
             if trial.preview:
                 http = await stack.enter_async_context(
                     httpx.AsyncClient(timeout=2.0, trust_env=False)
@@ -407,10 +421,16 @@ async def run_trial(
             "calls": calls,
             "post_overload_status": after_overload,
             "clean_shutdown": closed,
+            "recovery_ms": recovery_ms,
         }
         write_json(directory / "transport.json", transport)
     assert closed, f"{directory}: application did not exit cleanly"
-    report: dict[str, Any] = {**window, **transport, "profile": asdict(trial)}
+    report: dict[str, Any] = {
+        "ready_ms": ready_ms,
+        **window,
+        **transport,
+        "profile": asdict(trial),
+    }
     return report
 
 
@@ -644,7 +664,7 @@ def compare(
     return deltas, [name for name, passed in checks.items() if not passed]
 
 
-def describe_environment(model: Path) -> dict[str, object]:
+def describe_environment(model: Path | None) -> dict[str, object]:
     """Record comparable runtime metadata without copying the operator's model."""
 
     def command(*args: str) -> object:
@@ -665,9 +685,7 @@ def describe_environment(model: Path) -> dict[str, object]:
             "stderr": result.stderr,
         }
 
-    tensorrt = import_module("tensorrt")
-
-    return {
+    environment: dict[str, object] = {
         "git": command("git", "rev-parse", "HEAD"),
         "git_status": command("git", "status", "--short"),
         "kernel": command("uname", "-a"),
@@ -678,12 +696,17 @@ def describe_environment(model: Path) -> dict[str, object]:
         "cuda": command("nvcc", "--version"),
         "gstreamer": command("gst-launch-1.0", "--version"),
         "python": sys.version,
-        "tensorrt": tensorrt.__version__,
         "mcp": version("mcp"),
         "httpx": version("httpx"),
         "sensor": os.environ["IMX_CAMERA_SENSOR"],
         "sensor_id": int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")),
         "cooling": os.environ["IMX_MCP_COOLING"],
+    }
+    if model is None:
+        return environment
+    return {
+        **environment,
+        "tensorrt": import_module("tensorrt").__version__,
         "model_sha256": model_digest(model),
         "input_shape": model_shape(),
         "input_name": os.getenv("IMX_MCP_INPUT_NAME"),
@@ -981,3 +1004,124 @@ def test_shared_demo_with_active_hls(
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=300))
     assert closed.exists(), "example did not finish its lifespan after MCP EOF"
+
+
+@pytest.mark.benchmark
+def test_local_camera_reconnect_soak() -> None:
+    """Recreate local clients and recover capture across measured CPU sessions."""
+    from statistics import median
+
+    from tests.hardware.mcp_inference_benchmark_app import resources
+
+    if os.getenv("IMX_MCP_RECONNECT_HARDWARE") != "1":
+        pytest.skip("set IMX_MCP_RECONNECT_HARDWARE=1 on the physical Jetson")
+    assert os.environ["IMX_CAMERA_SENSOR"] in {"IMX219", "IMX477"}
+    assert shutil.which("tegrastats")
+    seconds = int(os.getenv("IMX_MCP_SOAK_SECONDS", "3600"))
+    assert 3600 <= seconds <= 7200
+    target = Path(os.environ["IMX_MCP_EVIDENCE_DIR"]).resolve() / "reconnect"
+    target.mkdir(parents=True)
+    profile = Trial("cpu", jpeg=True)
+    write_json(
+        target / "environment.json",
+        {
+            **describe_environment(None),
+            "camera": asdict(
+                profile.camera_config(int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")))
+            ),
+            "loaded_seconds": seconds,
+            "status_hz": 5,
+            "snapshot_hz": 1,
+        },
+    )
+    trace: list[dict[str, Any]] = []
+    first_client: dict[str, Any] | None = None
+    failures: list[str] = []
+
+    async def scenario() -> None:
+        nonlocal first_client
+        for label, duration in [
+            ("warmup", 30),
+            ("control-before", 60),
+            *(
+                (f"session-{cycle}", seconds // 6 + int(cycle < seconds % 6))
+                for cycle in range(6)
+            ),
+            ("control-after", 60),
+        ]:
+            loaded = label.startswith("session")
+            trial = replace(profile, mcp=loaded, recover_capture=loaded)
+            row: dict[str, Any] = {"window": label, "seconds": duration}
+            trace.append(row)
+            try:
+                # The CPU profile opens neither a model nor an engine cache.
+                report = await asyncio.wait_for(
+                    run_trial(target / label, trial, target, target, duration),
+                    duration + 80,
+                )
+                metrics = summary(report)
+                samples = report["resources"]
+                size = max(1, min(300, len(samples) // 2))
+                early, late = samples[:size], samples[-size:]
+                rss_growth = median(s["rss_kib"] for s in late) - median(
+                    s["rss_kib"] for s in early
+                )
+                fd_growth = max(s["fd_count"] for s in late) - max(
+                    s["fd_count"] for s in early
+                )
+                client = resources()
+                row.update(
+                    metrics=metrics,
+                    ready_ms=report["ready_ms"],
+                    recovery_ms=report["recovery_ms"],
+                    clean_shutdown=report["clean_shutdown"],
+                    rss_growth_kib=rss_growth,
+                    fd_growth=fd_growth,
+                    client_fds=client["fd_count"],
+                    client_threads=client["threads"],
+                    client_rss_kib=client["rss_kib"],
+                )
+                issues = check_trial(metrics, trial, duration)
+                if loaded:
+                    if report["ready_ms"] > 15000:
+                        issues.append("reconnect_deadline")
+                    if (
+                        rss_growth > _LIMITS["soak_rss_growth_kib"]
+                        or fd_growth > _LIMITS["soak_fd_growth"]
+                    ):
+                        issues.append("server_resource_growth")
+                    if report["start"]["camera"]["recovery_count"] != 1:
+                        issues.append("expected_one_recovery")
+                    if first_client is None:
+                        first_client = row
+                    else:
+                        if (
+                            row["client_threads"] > first_client["client_threads"]
+                            or row["client_fds"] > first_client["client_fds"] + 2
+                            or row["client_rss_kib"]
+                            > first_client["client_rss_kib"]
+                            + _LIMITS["soak_rss_growth_kib"]
+                        ):
+                            issues.append("client_resource_growth")
+                failures.extend(f"{label}: {issue}" for issue in issues)
+            except Exception as error:
+                row["clean_shutdown"] = (target / label / "closed").exists()
+                failures.append(f"{label}: {type(error).__name__}: {error}")
+                raise
+            finally:
+                write_json(
+                    target / "summary.json",
+                    {
+                        "windows": trace,
+                        "failures": failures,
+                        "completed_sessions": sum(
+                            r["window"].startswith("session")
+                            and "metrics" in r
+                            and r.get("clean_shutdown", False)
+                            for r in trace
+                        ),
+                    },
+                )
+
+    asyncio.run(scenario())
+    assert not failures, "\n".join(failures)
