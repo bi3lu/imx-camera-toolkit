@@ -11,6 +11,7 @@ guide when choosing between CPU, GPU, MJPEG, WebRTC, and HLS paths.
 | [CPU/GPU release checklist](RELEASE_CHECKLIST.md) | Maintainers | Run host, Jetson, packaging, security, and release gates. |
 | [MCP compatibility matrix](MCP_COMPATIBILITY.md) | Operators and client integrators | Choose a tested interpreter, client and Jetson configuration. |
 | [Local MCP camera observer guide](MCP_GUIDE.md) | Client integrators | Use the example to read camera status and save a JPEG over local stdio. |
+| [Local MCP demo](mcp/local-demo.md) | Client integrators | Reproduce the README replay and view the shared CPU camera while requesting a snapshot. |
 | [Embedded TensorRT and MCP example](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) | Application integrators | Run mapped inference and browser preview from one Jetson capture. |
 | [MCP Python SDK runtime ADR](adr/ADR-mcp-python-sdk-runtime.md) | Maintainers | Review the selected runtime and reproduce the SDK comparison. |
 | [Local MCP validation on Jetson](mcp/jetson-validation.md) | Maintainers and client integrators | Review physical runtime evidence, the matched benchmarks and outstanding release checks. |
