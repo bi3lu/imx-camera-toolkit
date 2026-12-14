@@ -1,3 +1,4 @@
+
 name: Publish to PyPI
 
 on:
@@ -8,8 +9,36 @@ permissions:
   contents: read
 
 jobs:
+  validate-release:
+    name: Validate release origin
+    if: startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release commit belongs to main
+        shell: bash
+        run: |
+          echo "Release tag: $GITHUB_REF_NAME"
+          echo "Release commit: $(git rev-parse HEAD)"
+
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Release commit does not belong to main."
+            exit 1
+          fi
+
+          echo "Release commit successfully validated."
+
   publish:
     name: Build and publish distribution
+    needs: validate-release
     if: startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     environment:
@@ -20,12 +49,18 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.14"
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
+
       - name: Verify release tag matches package version
         run: |
           package_version="$(uv version --short)"
@@ -33,8 +68,10 @@ jobs:
             echo "::error::Release tag $GITHUB_REF_NAME does not match package version $package_version."
             exit 1
           fi
+
       - name: Build wheel and source distribution
         run: uv build
+
       - name: Verify installed wheel version matches release tag
         run: |
           consumer_dir=$(mktemp -d)
@@ -54,5 +91,6 @@ jobs:
           assert imx_camera_toolkit.__version__ == installed_version
           assert os.environ["GITHUB_REF_NAME"] == f"v{installed_version}"
           PY
+
       - name: Publish with PyPI Trusted Publishing
         run: uv publish --trusted-publishing always dist/*
