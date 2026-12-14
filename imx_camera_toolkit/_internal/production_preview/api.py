@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, Security
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security.utils import get_authorization_scheme_param
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from imx_camera_toolkit._internal.api.security import (
     BROWSER_SESSION_COOKIE,
@@ -32,8 +37,48 @@ NO_CACHE_HEADERS = {
     "Pragma": "no-cache",
 }
 
+_HLS_MEMORY_LIMIT = 1024 * 1024
+
 MAX_FEEDBACK_COUNTER = (1 << 63) - 1
 MAX_FEEDBACK_MILLISECONDS = 60_000.0
+
+
+class _RollingAssetResponse(FileResponse):
+    """Own a stable HLS representation until the HTTP transfer finishes."""
+
+    def _snapshot(self, stack: ExitStack, ranged: bool) -> Response:
+        """Read a bounded prefix in memory and spill larger or ranged assets."""
+        with open(self.path, "rb") as source:
+            stat = os.fstat(source.fileno())
+            prefix = source.read(_HLS_MEMORY_LIMIT + 1)
+
+            if not ranged and len(prefix) <= _HLS_MEMORY_LIMIT:
+                self.headers["content-length"] = str(len(prefix))
+                self.set_stat_headers(stat)
+                return Response(prefix, headers=self.headers)
+
+            snapshot = Path(stack.enter_context(TemporaryDirectory())) / "asset"
+
+            with snapshot.open("wb") as target:
+                target.write(prefix)
+                shutil.copyfileobj(source, target, length=self.chunk_size)
+
+            os.utime(snapshot, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            return FileResponse(
+                snapshot, media_type=self.media_type, headers=self.headers
+            )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Release temporary storage after completion, disconnect or failure."""
+        ranged = any(key == b"range" for key, _ in scope["headers"])
+        with ExitStack() as stack:
+            try:
+                response = await run_in_threadpool(self._snapshot, stack, ranged)
+
+            except FileNotFoundError as error:
+                raise HTTPException(404, "HLS asset unavailable") from error
+
+            await response(scope, receive, send)
 
 
 def _serialize_health(server: ProductionPreviewServer) -> dict[str, object]:
@@ -436,7 +481,7 @@ def create_production_preview_app(
         "/api/preview/hls/{client_id}/{asset}",
         dependencies=[Security(authorize, scopes=["stream:read"])],
     )
-    def hls_asset(client_id: str, asset: str) -> FileResponse:
+    def hls_asset(client_id: str, asset: str) -> Response:
         """Serve a safe rolling playlist or MPEG-TS segment."""
         try:
             path = server.hls_asset(client_id, asset)
@@ -457,7 +502,7 @@ def create_production_preview_app(
         )
 
         headers = NO_CACHE_HEADERS if asset == "playlist.m3u8" else {}
-        return FileResponse(path, media_type=media_type, headers=headers)
+        return _RollingAssetResponse(path, media_type=media_type, headers=headers)
 
     @application.delete(
         "/api/preview/session/{client_id}",

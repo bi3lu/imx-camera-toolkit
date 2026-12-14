@@ -5,6 +5,8 @@ working CSI camera to check its status and capabilities and save an optional
 JPEG. The client starts the installed `imx-camera mcp` command, which owns one
 CPU camera for that connection.
 
+Check the tested JetPack, Python and client combinations before installation. [MCP compatibility matrix](MCP_COMPATIBILITY.md)
+
 ## Set up on Jetson
 
 Use the JetPack system Python so capture can use the JetPack-provided

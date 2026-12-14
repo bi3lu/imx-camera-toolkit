@@ -7,6 +7,7 @@ import atexit
 import json
 import os
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -17,7 +18,10 @@ import pytest
 
 from imx_camera_toolkit import CameraConfig, CameraOpenError, CameraStats
 from imx_camera_toolkit._internal import cli
-from imx_camera_toolkit._internal.camera.publishing.jpeg_slot import JPEGPreview
+from imx_camera_toolkit._internal.camera.publishing.jpeg_slot import (
+    JPEGPreview,
+    JPEGPublication,
+)
 from imx_camera_toolkit._internal.mcp import launcher
 from imx_camera_toolkit._internal.mcp.contracts import CameraSnapshot
 from imx_camera_toolkit._internal.mcp.snapshot_adapter import CameraSnapshotAdapter
@@ -42,6 +46,7 @@ class _Camera:
 
     def __init__(self, config: CameraConfig, *, fail: bool = False) -> None:
         self.config = config
+        self.stale = False
         self.fail = fail
         self.running = False
 
@@ -69,6 +74,11 @@ class _Camera:
     def _jpeg_preview(self) -> JPEGPreview:
         """Keep positive snapshot waits pending until cancelled."""
         assert self.running
+        if self.stale:
+            jpeg = JPEGPublication(
+                b"fixture", 1, 1, 1, 65, time.monotonic_ns() - 100_000_000
+            )
+            return JPEGPreview("running", True, True, 1, 1, 65, jpeg)
         print("sampled preview", flush=True)
         return JPEGPreview("running", self.config.enable_preview, True, 1, 1, 65, None)
 
@@ -100,7 +110,9 @@ def _launch(profile: str) -> int:
     def camera(config: CameraConfig) -> _Camera:
         """Construct the fixture using the real launcher's configuration."""
         assert config.sensor_id == 2
-        return _Camera(config, fail=profile == "fail")
+        source = _Camera(config, fail=profile == "fail")
+        source.stale = profile == "overlap"
+        return source
 
     atexit.register(os.write, 1, b"process exited\n")
     with patch.object(launcher, "Camera", camera):
@@ -294,7 +306,7 @@ def test_stdio_concurrent_requests_share_capture_and_release_cancelled_slot() ->
     """Reject a third snapshot, admit a replacement, and drain before one stop."""
     pytest.importorskip("mcp")
 
-    async def scenario() -> None:
+    async def cycle() -> None:
         async with _process("overlap") as process:
             assert process.stderr is not None and process.stdin is not None
             assert await process.stderr.readline() == b"capture started\n"
@@ -308,6 +320,19 @@ def test_stdio_concurrent_requests_share_capture_and_release_cancelled_slot() ->
                     name="camera_snapshot",
                     arguments={"wait_ms": request_id},
                 )
+
+            await _request(process, 10, "tools/list")
+            listed = (await _response(process))["result"]["tools"]
+            assert "camera_snapshot" in {tool["name"] for tool in listed}
+            await _request(
+                process,
+                11,
+                "tools/call",
+                name="camera_snapshot",
+                arguments={"max_age_ms": 1},
+            )
+            stale = (await _response(process))["result"]
+            assert json.loads(stale["content"][0]["text"])["code"] == "snapshot_stale"
 
             await snapshot(1)
             assert await process.stderr.readline() == b"snapshot 1 entered\n"
@@ -342,7 +367,11 @@ def test_stdio_concurrent_requests_share_capture_and_release_cancelled_slot() ->
             assert set(cleanup[:2]) == {b"snapshot 2 exited", b"snapshot 5 exited"}
             assert cleanup[2:] == [b"capture stopped", b"process exited"]
 
-    asyncio.run(asyncio.wait_for(scenario(), 15))
+    async def scenario() -> None:
+        for _ in range(3):
+            await asyncio.wait_for(cycle(), 10)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("disconnect", [False, True], ids=["cancel", "eof"])

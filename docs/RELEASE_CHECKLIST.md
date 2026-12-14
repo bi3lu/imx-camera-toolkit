@@ -26,7 +26,7 @@ uv export --all-extras --format cyclonedx1.5 --frozen \
 ## Jetson gate
 
 Run the `Jetson hardware validation` GitHub Actions workflow on a self-hosted
-runner labeled `jetson`. Manual runs select the connected IMX219 or IMX477 and
+runner labeled `jetson`. Manual and scheduled runs use the trusted default branch. Manual runs select the connected IMX219 or IMX477 and
 provide a local ONNX model path. The weekly trusted-branch run reads
 `JETSON_SENSOR`, `JETSON_SENSOR_ID`, `JETSON_ONNX_MODEL_PATH`, and
 `JETSON_BENCHMARK_SECONDS` repository variables. The workflow must verify:
@@ -36,6 +36,8 @@ provide a local ONNX model path. The weekly trusted-branch run reads
 - simultaneous TensorRT and H.264 production preview using the resolved
   NVENC/x264 backend, with engine preparation on the main thread, inference on
   its consumer thread, and CUDA overlay rendering on the GStreamer thread;
+- rolling HLS playlist and segment reads during GPU overload and the sustained
+  soak, with complete HTTP bodies matching the declared lengths;
 - WebRTC decode smoke test with matching SDP fmtp, real RTP counters, a
   late-joining peer, and a subscription beginning mid-GOP;
 - TensorRT/ONNX Runtime output parity;
@@ -46,7 +48,7 @@ Keep this runner dedicated and preferably ephemeral or reset between jobs. It
 must not hold deploy keys, release credentials, or unrelated private data: the
 workflow executes repository code directly on physical hardware and must never
 run automatically for untrusted pull requests. The scheduled run executes only
-the repository default branch.
+the repository default branch. Restrict runner access to this trusted workflow and ref in the runner group settings.
 
 Archive the benchmark together with `nvpmodel -q`, `jetson_clocks --show`,
 JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
@@ -81,6 +83,21 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 - Never publish or share cached TensorRT `.engine` files as portable assets.
 
 ## MCP release gates
+
+Record the full candidate SHA, workflow run links, artifact hashes, date and reviewer for each stage. List every skipped, failed or deferred check with its reason and affected configuration. The release maintainer signs off each advertised profile against evidence from the same revision.
+
+| Stage | Required candidate evidence and approval |
+| --- | --- |
+| Local stdio | Attach Quality's six host reports (core and MCP on Python 3.10–3.12), passing lint, typing, CodeQL and dependency audit, and the tested wheel, sdist and CycloneDX SBOM. The hardware operator confirms the packaged camera smoke and independent client results on the named board and sensor. Pending physical evidence blocks a verified Jetson row. |
+| Local MCP recovery | Archive six completed sessions, the control windows and cleanup results from the [physical reconnect soak](mcp/reconnect-soak.md). Review resource trends and recovery deadlines on the release candidate. |
+| Cached inference | Attach both precision reports from the [operator-model parity procedure](mcp/jetson-inference-validation.md#run-the-tests) and require the selected release profile to pass. Attach matched baseline/loaded trial JSON, overload recovery and a 1–2 hour soak with RSS and capture counters. The operator records the model, runtime, power mode and cooling. Missing or failed trials block performance and sustained-operation claims for that configuration. |
+| Remote HTTP | The deployment operator and security reviewer approve the actual issuer, second-machine TLS client, subject isolation, audit and limits using the remote procedure below. Keep remote deployment unverified until the signed-off report and physical trials are available. |
+
+The Jetson artifact includes the checked-out SHA, hardware metadata, JUnit reports with skip reasons and a standalone four-row capture benchmark JSON on a successful run. Review partial uploads alongside the job result. Run the longer inference and remote procedures separately and attach their JSON to the same candidate record.
+
+- Review the [compatibility matrix](MCP_COMPATIBILITY.md) against the candidate and refresh the evidence required by the [release policy](adr/ADR-mcp-release-policy.md).
+
+- Before publishing a [README recording](mcp/local-demo.md#record-the-release-candidate), check the visible scene and metadata against the approved take and obtain maintainer approval. Include inference footage only after its physical gate passes.
 
 The [November 25, 2026 Jetson run](mcp/jetson-validation.md) passed the
 packaged CPU smoke, SDK and native coexistence, local protocol and client
@@ -190,6 +207,7 @@ compare against that baseline.
   throttling, second-subject access and recovery alongside the camera,
   inference and preview metrics.
   Include control and preview authorization tests for any such tools shipped.
+  [Remote security review and open gates](mcp/remote-security-review.md) ·
   [TLS deployment and second-operator trial](MCP_SECURITY.md) ·
   [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
   [Remote audit and telemetry](mcp/remote-audit.md) ·

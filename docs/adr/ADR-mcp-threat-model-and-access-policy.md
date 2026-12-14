@@ -2,6 +2,23 @@
 
 **Status** Accepted.
 
+## Preview URL discovery decision
+
+Defer `preview_get_url` for v0.9.0. The proposed use case is a human
+following a link from an MCP client into the production browser viewer.
+The target client, its ability to open the system browser, and the deployment's
+exact HTTPS preview origin still need operator approval. Until then, operators
+provide the browser entry point directly. The tool is unregistered on both
+transports. The proposed `mcp:preview:read` scope grants no tools on its own.
+
+To revisit this decision, record the client and browser versions, approve a
+fixed HTTPS entry point, and verify that opening it in a fresh browser session
+requires a separate preview login before signaling or media access. Repeat
+with an existing authorized session and verify playback. Any future tool may
+return only the operator-configured entry point, without credentials, signed
+parameters or caller-supplied destinations.
+[Field-mode viewer procedure](../MCP_SECURITY.md#opening-the-production-preview)
+
 ## Context and trust boundaries
 
 The current MCP spike exchanges synthetic responses over client-launched
@@ -60,7 +77,7 @@ cannot select a grant set in request arguments or protocol metadata.
 | `camera_snapshot` | `mcp:snapshot:read` | Deny | Allow | Deny | Deny | Deny | v0.9.0 |
 | `inference_status` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
 | `inference_latest` | `mcp:inference:read` | Deny | Deny | Allow | Deny | Deny | v0.9.0 |
-| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.2 |
+| `camera_set_controls` | `mcp:camera:control` | Deny | Deny | Deny | Allow | Deny | v0.9.0 |
 | `preview_get_url` | `mcp:preview:read` | Deny | Deny | Deny | Deny | Deny | Conditional |
 
 Each named profile above has `mcp:camera:status`. Vision adds

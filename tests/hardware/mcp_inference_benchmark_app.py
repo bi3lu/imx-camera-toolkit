@@ -14,11 +14,13 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock, get_ident
+from threading import Event, Lock, get_ident
 from time import monotonic_ns, process_time
+from typing import Any
 
 from anyio import create_task_group, fail_after
 
+from imx_camera_toolkit._internal.inference.interop import InteropRuntime
 from imx_camera_toolkit._internal.telemetry import TegrastatsSampler
 from imx_camera_toolkit.camera import (
     Camera,
@@ -56,6 +58,7 @@ class Trial:
     preview: bool = False
     mcp: bool = False
     height: int = 720
+    recover_capture: bool = False
 
     def camera_config(self, sensor_id: int) -> CameraConfig:
         """Keep capture and publication settings identical across a pair."""
@@ -83,7 +86,13 @@ def model_shape() -> tuple[int, int, int, int]:
     return (1, 3, height, width)
 
 
-def make_runner(model: Path, cache: Path) -> TensorRTRunner:
+def make_runner(
+    model: Path,
+    cache: Path,
+    *,
+    interop: InteropRuntime | None = None,
+    precision: str | None = None,
+) -> TensorRTRunner:
     """Prepare a comparable operator-supplied model and trust configuration."""
     key = os.getenv("IMX_MCP_MODEL_PUBLIC_KEY")
     if bool(key) == (os.getenv("IMX_MCP_ALLOW_UNSIGNED_MODEL") == "1"):
@@ -94,7 +103,10 @@ def make_runner(model: Path, cache: Path) -> TensorRTRunner:
         cache_dir=cache,
         input_name=os.getenv("IMX_MCP_INPUT_NAME") or None,
         shape_profile=ShapeProfile(shape, shape, shape),
-        precision=os.getenv("IMX_MCP_PRECISION", "fp16"),
+        precision=(
+            os.getenv("IMX_MCP_PRECISION", "fp16") if precision is None else precision
+        ),
+        interop=interop,
         require_signed_model=bool(key),
         public_key_path=Path(key) if key else None,
     )
@@ -203,6 +215,7 @@ def resources() -> dict[str, object]:
             continue
     return {
         "rss_kib": rss,
+        "threads": len(list(Path("/proc/self/task").iterdir())),
         "fd_count": len(list(Path("/proc/self/fd").iterdir())),
         "thermal": thermal,
     }
@@ -216,6 +229,21 @@ async def measure(
     preview: ProductionPreviewServer | None,
 ) -> None:
     """Sample one synchronized interval and write JSON even with native log output."""
+    if isinstance(camera, RecoveringCamera):
+        with fail_after(30):
+            while not (directory / "inject").exists():
+                await asyncio.sleep(0.02)
+            initial = camera.stats().recovery_count
+            camera.inject_failure.set()
+            while camera.stats().recovery_count == initial:
+                await asyncio.sleep(0.02)
+            number, _ = await asyncio.to_thread(camera.wait_for_jpeg, 0, timeout=1)
+            following, jpeg = await asyncio.to_thread(
+                camera.wait_for_jpeg, number, timeout=3
+            )
+            assert jpeg and following > number
+            (directory / "recovered").touch()
+
     while not (directory / "start.json").exists():
         await asyncio.sleep(0.02)
     start, stop = json.loads((directory / "start.json").read_text())
@@ -284,6 +312,22 @@ async def measure(
     temporary.replace(directory / "window.json")
 
 
+class RecoveringCamera(Camera):
+    """Inject one capture-loop failure and reopen the physical backend normally."""
+
+    def __init__(self, config: CameraConfig) -> None:
+        """Arm the fault only when the connected test client requests it."""
+        super().__init__(config)
+        self.inject_failure = Event()
+
+    def _process_frame(self, frame: Any) -> Any:
+        """Fail once before publishing the next physical BGR frame."""
+        if self.inject_failure.is_set():
+            self.inject_failure.clear()
+            raise RuntimeError("controlled soak capture failure")
+        return super()._process_frame(frame)
+
+
 async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
     """Use one camera for the window and close consumers before capture."""
     from examples.mcp_inference_app import _http_preview, map_tensor_metadata
@@ -291,7 +335,7 @@ async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
     config = trial.camera_config(int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")))
     camera: Camera | GpuCamera
     if trial.backend == "cpu":
-        camera = Camera(config)
+        camera = RecoveringCamera(config) if trial.recover_capture else Camera(config)
     else:
         video = (
             VideoEncoderConfig(
