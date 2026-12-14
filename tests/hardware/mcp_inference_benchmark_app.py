@@ -20,6 +20,7 @@ from typing import Any
 
 from anyio import create_task_group, fail_after
 
+from imx_camera_toolkit._internal.inference.interop import InteropRuntime
 from imx_camera_toolkit._internal.telemetry import TegrastatsSampler
 from imx_camera_toolkit.camera import (
     Camera,
@@ -85,7 +86,13 @@ def model_shape() -> tuple[int, int, int, int]:
     return (1, 3, height, width)
 
 
-def make_runner(model: Path, cache: Path) -> TensorRTRunner:
+def make_runner(
+    model: Path,
+    cache: Path,
+    *,
+    interop: InteropRuntime | None = None,
+    precision: str | None = None,
+) -> TensorRTRunner:
     """Prepare a comparable operator-supplied model and trust configuration."""
     key = os.getenv("IMX_MCP_MODEL_PUBLIC_KEY")
     if bool(key) == (os.getenv("IMX_MCP_ALLOW_UNSIGNED_MODEL") == "1"):
@@ -96,7 +103,10 @@ def make_runner(model: Path, cache: Path) -> TensorRTRunner:
         cache_dir=cache,
         input_name=os.getenv("IMX_MCP_INPUT_NAME") or None,
         shape_profile=ShapeProfile(shape, shape, shape),
-        precision=os.getenv("IMX_MCP_PRECISION", "fp16"),
+        precision=(
+            os.getenv("IMX_MCP_PRECISION", "fp16") if precision is None else precision
+        ),
+        interop=interop,
         require_signed_model=bool(key),
         public_key_path=Path(key) if key else None,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,19 @@ import pytest
 from imx_camera_toolkit import FrameFormat, GpuFrame, MemoryType
 from imx_camera_toolkit._internal.camera.backends import GpuGStreamerCaptureBackend
 from imx_camera_toolkit._internal.camera.pipeline import build_gpu_gstreamer_pipeline
-from imx_camera_toolkit._internal.inference.interop import NativeCudaInterop
+from imx_camera_toolkit._internal.inference.interop import (
+    CudaBuffer,
+    CudaStream,
+    NativeCudaInterop,
+    NvmmSurface,
+)
 from imx_camera_toolkit.inference import FrameSpec, ShapeProfile, TensorRTRunner
 from tests.hardware.mcp_inference_benchmark_app import (
     make_runner,
     model_digest,
     model_shape,
 )
+from tests.integration.parity_metrics import compare_outputs
 
 np = pytest.importorskip("numpy")
 onnx = pytest.importorskip("onnx")
@@ -212,6 +219,33 @@ def test_tensorrt_and_onnx_runtime_boxes_match_for_one_nvmm_frame(
         backend.close()
 
 
+class _ParityInterop(NativeCudaInterop):
+    """Mirror the actual TensorRT input after preprocessing on its CUDA stream."""
+
+    prepared: bytes
+
+    def preprocess_nv12(
+        self,
+        surface: NvmmSurface,
+        destination: CudaBuffer,
+        *,
+        stream: CudaStream,
+        **options: Any,
+    ) -> None:
+        """Synchronously read the model tensor for the CPU reference runtime."""
+        super().preprocess_nv12(surface, destination, stream=stream, **options)
+        self.prepared = destination.copy_to_host(stream)
+
+
+def _onnx_outputs(model: Path, input_name: str, reference: Any) -> dict[str, Any]:
+    """Evaluate every named reference output using the prepared TensorRT input."""
+    session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+    (binding,) = session.get_inputs()
+    assert binding.type == "tensor(float)" and binding.name == input_name
+    names = [output.name for output in session.get_outputs()]
+    return dict(zip(names, session.run(names, {binding.name: reference}), strict=True))
+
+
 def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
     """Compare every named output of the benchmark model on one NVMM input."""
     if os.getenv("IMX_MCP_INFERENCE_HARDWARE") != "1":
@@ -226,8 +260,11 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
     atol = float(os.getenv("IMX_MCP_PARITY_ATOL", default_tolerance))
     assert 0 <= rtol < 1 and 0 <= atol < 1
 
-    _, _, height, width = model_shape()
-    runner = make_runner(model, tmp_path / "operator-parity-engines")
+    digest = model_digest(model)
+    pinned = os.getenv("IMX_MCP_PARITY_MODEL_SHA256")
+    assert pinned is None or digest == pinned, "operator model digest mismatch"
+    assert precision in {"fp16", "fp32"}
+    diagnostic = "fp32" if precision == "fp16" else "fp16"
     pipeline = build_gpu_gstreamer_pipeline(
         capture_width=1920,
         capture_height=1080,
@@ -237,58 +274,63 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
         sensor_id=int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")),
     )
     backend = GpuGStreamerCaptureBackend(pipeline, 1280, 720, enable_preview=False)
-    interop = NativeCudaInterop()
     spec = FrameSpec(1280, 720, FrameFormat.NV12_NVMM, MemoryType.NVMM)
+    frame = None
+    input_digests = []
+    accepted = False
     try:
-        runner.prepare(spec)
-        session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
-        (model_input,) = session.get_inputs()
-        assert model_input.type == "tensor(float)"
-        backend.open()
-        success, frame = backend.read()
-        assert success and frame is not None
-        reference = _reference_input(interop, frame, height, width)
-        names = [output.name for output in session.get_outputs()]
-        expected = dict(
-            zip(names, session.run(names, {model_input.name: reference}), strict=True)
-        )
-        actual = {
-            output.name: np.asarray(output.data)
-            for output in runner.infer(frame).outputs
-        }
+        for mode in (precision, diagnostic):
+            interop = _ParityInterop()
+            cache = tmp_path / mode
+            runner = make_runner(model, cache, precision=mode, interop=interop)
+            try:
+                runner.prepare(spec)
+                if frame is None:
+                    backend.open()
+                    success, frame = backend.read()
+                    assert success and frame is not None
+                result = runner.infer(frame)
+                reference = np.frombuffer(interop.prepared, dtype=np.float32).reshape(
+                    model_shape()
+                )
+                input_digests.append(hashlib.sha256(interop.prepared).hexdigest())
+                input_name = result.metadata["input_name"]
+                assert isinstance(input_name, str)
+                expected = _onnx_outputs(model, input_name, reference)
+                actual = {
+                    output.name: np.asarray(output.data) for output in result.outputs
+                }
+                tolerance = 0.02 if mode == "fp16" else 0.001
+                rel, abs_ = (
+                    (rtol, atol) if mode == precision else (tolerance, tolerance)
+                )
+                observations = compare_outputs(actual, expected, rtol=rel, atol=abs_)
+                (metadata_path,) = cache.glob("*.engine.json")
+                report = {
+                    "precision": mode,
+                    "model_sha256": digest,
+                    "input_shape": model_shape(),
+                    "input_sha256": input_digests[-1],
+                    "preprocessing": result.metadata["preprocessing"],
+                    "engine_cache_hit": runner.cache_hit,
+                    "engine": json.loads(metadata_path.read_text()),
+                    "rtol": rel,
+                    "atol": abs_,
+                    "onnxruntime": ort.__version__,
+                    "outputs": observations,
+                }
+                (evidence / f"operator-parity-{mode}.json").write_text(
+                    json.dumps(report, indent=2, allow_nan=False)
+                )
+                if mode == precision:
+                    accepted = bool(observations) and all(
+                        row["passed"] for row in observations
+                    )
+            finally:
+                runner.close()
     finally:
-        runner.close()
         backend.close()
-
-    observations = []
-    for name in sorted(expected.keys() | actual.keys()):
-        row: dict[str, object] = {"name": name, "passed": False}
-        observations.append(row)
-        if name not in actual or name not in expected:
-            continue
-        got, want = actual[name], expected[name]
-        row.update(
-            {"tensorrt_shape": list(got.shape), "onnxruntime_shape": list(want.shape)}
-        )
-        if got.shape != want.shape or not got.size:
-            continue
-        if np.all(np.isfinite(got)) and np.all(np.isfinite(want)):
-            row["max_abs_error"] = float(np.max(np.abs(got.astype(np.float64) - want)))
-            row["passed"] = bool(np.allclose(got, want, rtol=rtol, atol=atol))
-
-    (evidence / "operator-parity.json").write_text(
-        json.dumps(
-            {
-                "precision": precision,
-                "model_sha256": model_digest(model),
-                "input_shape": model_shape(),
-                "rtol": rtol,
-                "atol": atol,
-                "onnxruntime": ort.__version__,
-                "outputs": observations,
-            },
-            indent=2,
-            allow_nan=False,
-        )
-    )
-    assert observations and all(row["passed"] for row in observations)
+    assert (
+        input_digests[0] == input_digests[1]
+    ), "prepared input changed across precision profiles"
+    assert accepted, f"operator parity failed for {precision}; see {evidence}"
