@@ -61,9 +61,17 @@ and startup/shutdown observations. The automated test covers HLS delivery
 and decoding. The existing Jetson WebRTC gate covers the peer roundtrip.
 
 The parity tests use the generated dynamic fixture and the operator model.
-Within each check, TensorRT and ONNX Runtime use the same CUDA-preprocessed
-frame. The operator check compares every output name, shape, and finite value
-under the chosen tolerances. CPU reads of input tensors are confined to these
+Set `IMX_MCP_PARITY_MODEL_SHA256` to the previously recorded ONNX digest
+when reproducing an operator result. Use a fresh evidence directory for each run.
+The operator check runs both precisions on one physical frame and feeds ONNX
+Runtime a copy of the input binding consumed by each engine. Both input hashes
+must match. Archive `operator-parity-fp16.json` and `operator-parity-fp32.json`.
+Each records engine identity, preprocessing, output shapes, finite ranges,
+failed element counts, and maximum absolute and relative errors. Relative error
+excludes zero references, which are still checked against the absolute tolerance.
+The configured precision determines acceptance. The other precision uses its
+default tolerances for diagnosis. Qualify an alternative profile only after
+operator agreement and a passing run with that profile selected. CPU reads of input tensors are confined to these
 reference checks. The CPU CLI smoke tests also decode the actual MCP JPEG and
 validate its acquisition age.
 
