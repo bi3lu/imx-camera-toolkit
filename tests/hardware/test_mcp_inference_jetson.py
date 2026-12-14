@@ -121,13 +121,18 @@ async def baseline_process(command: list[str], output: Path) -> AsyncIterator[No
 
 
 def child_environment() -> dict[str, str]:
-    """Pass only the benchmark profile and explicit JetPack runtime settings."""
+    """Pass the benchmark profile, temporary directory and JetPack runtime settings."""
     return {
         key: value
         for key, value in os.environ.items()
         if key.startswith(("IMX_MCP_", "GST_"))
         or key
-        in {"IMX_CAMERA_SENSOR_ID", "IMX_VIDEO_ENCODER_BACKEND", "LD_LIBRARY_PATH"}
+        in {
+            "IMX_CAMERA_SENSOR_ID",
+            "IMX_VIDEO_ENCODER_BACKEND",
+            "LD_LIBRARY_PATH",
+            "TMPDIR",
+        }
     }
 
 
@@ -851,6 +856,20 @@ def test_mcp_inference_soak(jetson: tuple[Path, Path, Path]) -> None:
     assert not issues, "\n".join(issues)
 
 
+def demo_command(script: Path, closed: Path, args: list[str]) -> list[str]:
+    """Run the example as a script and mark a normal return from its main block."""
+    return [
+        sys.executable,
+        "-c",
+        "import runpy, sys; from pathlib import Path; "
+        "marker = Path(sys.argv.pop(1)); "
+        "runpy.run_path(sys.argv.pop(1), run_name='__main__'); marker.touch()",
+        str(closed),
+        str(script),
+        *args,
+    ]
+
+
 def test_shared_demo_with_active_hls(
     jetson: tuple[Path, Path, Path], free_tcp_port: int
 ) -> None:
@@ -871,12 +890,6 @@ def test_shared_demo_with_active_hls(
 
     _, _, height, width = model_shape()
     args = [
-        "-c",
-        "import runpy, sys; from pathlib import Path; "
-        "marker = Path(sys.argv.pop(1)); "
-        "runpy.run_path(sys.argv[1], run_name='__main__'); marker.touch()",
-        str(closed),
-        str(_ROOT / "examples/mcp_inference_app.py"),
         str(model),
         "--model-id",
         "jetson-validation",
@@ -902,7 +915,8 @@ def test_shared_demo_with_active_hls(
 
     async def scenario() -> None:
         """Observe media progress, freshness, and the result at the GPU JPEG gate."""
-        async with sdk_process([sys.executable, *args], target) as client:
+        command = demo_command(_ROOT / "examples/mcp_inference_app.py", closed, args)
+        async with sdk_process(command, target) as client:
             assert {tool.name for tool in (await client.list_tools()).tools} == {
                 "camera_status",
                 "camera_capabilities",
