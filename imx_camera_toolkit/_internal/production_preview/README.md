@@ -146,7 +146,11 @@ config = ProductionPreviewConfig(
 
 The application writes only into the configured directory. `hlssink2` removes
 old segments beyond `hls_max_files`. The FastAPI route accepts only
-`playlist.m3u8` and `segmentNNNNN.ts`, preventing path traversal.
+`playlist.m3u8` and `segmentNNNNN.ts`, preventing path traversal. Each HTTP response uses a snapshot taken before
+headers are sent, so a playlist update or segment eviction cannot interrupt an
+admitted transfer. A missing asset returns HTTP 404. Full reads up to 1 MiB
+use memory. Larger transfers and byte-range requests use a private file in the
+system temporary directory for the lifetime of the response.
 
 ## GPU overlay and CPU fallback
 
