@@ -36,6 +36,8 @@ provide a local ONNX model path. The weekly trusted-branch run reads
 - simultaneous TensorRT and H.264 production preview using the resolved
   NVENC/x264 backend, with engine preparation on the main thread, inference on
   its consumer thread, and CUDA overlay rendering on the GStreamer thread;
+- rolling HLS playlist and segment reads during GPU overload and the sustained
+  soak, with complete HTTP bodies matching the declared lengths;
 - WebRTC decode smoke test with matching SDP fmtp, real RTP counters, a
   late-joining peer, and a subscription beginning mid-GOP;
 - TensorRT/ONNX Runtime output parity;
