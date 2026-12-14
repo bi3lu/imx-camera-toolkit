@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +28,30 @@ from imx_camera_toolkit.production_preview import ProductionPreviewServer
 from imx_camera_toolkit.testing import mock_gpu_frame
 from tests.hardware import mcp_inference_benchmark_app as app
 from tests.hardware import test_mcp_inference_jetson as benchmark
+
+
+@pytest.mark.integration
+def test_demo_launcher_forwards_arguments_and_marks_clean_eof(tmp_path: Path) -> None:
+    """Exercise the hardware launcher in a child that reports its actual argv."""
+    script = tmp_path / "demo script.py"
+    script.write_text(
+        "import json, sys\n"
+        "assert __name__ == '__main__'\n"
+        "assert sys.stdin.read() == ''\n"
+        "print(json.dumps(sys.argv))\n"
+        "if '--fail' in sys.argv: sys.exit(2)\n"
+    )
+    closed = tmp_path / "closed"
+    args = [str(tmp_path / "my model.onnx"), "--public-key", "my key", "--port", "8000"]
+    command = benchmark.demo_command(script, closed, args)
+    failed = subprocess.run([*command, "--fail"], input=b"", timeout=5)  # noqa: S603
+    assert failed.returncode == 2
+    assert not closed.exists()
+    result = subprocess.run(  # noqa: S603
+        command, input=b"", capture_output=True, check=True, timeout=5
+    )
+    assert json.loads(result.stdout) == [str(script), *args]
+    assert closed.is_file()
 
 
 def _synthetic_process(directory: Path, model: Path, cache: Path) -> None:
