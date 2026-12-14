@@ -1,0 +1,3 @@
+# Default owner for all files. Protect changes to ownership and CI configuration.
+* @bi3lu
+/.github/ @bi3lu
