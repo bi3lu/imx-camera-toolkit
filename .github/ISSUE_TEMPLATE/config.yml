@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and general support
+    url: https://github.com/bi3lu/imx-camera-toolkit/discussions
+    about: Ask usage questions or discuss ideas with the community.
+  - name: Private vulnerability reporting
+    url: https://github.com/bi3lu/imx-camera-toolkit/security/advisories/new
+    about: Report suspected security vulnerabilities privately.
