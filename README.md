@@ -172,6 +172,21 @@ uv run pytest tests/unit tests/integration -m "not hardware and not benchmark"
 
 Hardware tests and benchmarks are separate from the regular test suite.
 
+## Contributing
+
+Contributions are welcome! Whether you are fixing bugs, improving
+documentation, adding features, or validating new hardware configurations,
+please read our project guidelines before submitting changes.
+
+- [Contributing guidelines](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security Policy](SECURITY.md)
+- [Project Governance](GOVERNANCE.md)
+- [Contributors](CONTRIBUTORS.md)
+- [Getting Support](SUPPORT.md)
+
+All external pull requests should target the `develop` branch.
+
 ## Support
 
 If you find this project useful, consider supporting its development
