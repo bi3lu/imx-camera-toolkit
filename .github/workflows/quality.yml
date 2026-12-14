@@ -1,3 +1,4 @@
+
 name: Quality
 
 on:
@@ -226,3 +227,34 @@ jobs:
           name: distributions-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+
+  quality-gate:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    needs:
+      - lint-and-types
+      - tests
+      - package
+    if: ${{ always() }}
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required jobs
+        shell: bash
+        env:
+          LINT_RESULT: ${{ needs.lint-and-types.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          echo "Lint and type check: $LINT_RESULT"
+          echo "Host tests: $TEST_RESULT"
+          echo "Build distribution: $PACKAGE_RESULT"
+
+          if [[ "$LINT_RESULT" != "success" ||
+                "$TEST_RESULT" != "success" ||
+                "$PACKAGE_RESULT" != "success" ]]; then
+            echo "::error::Quality Gate failed. All required jobs must succeed."
+            exit 1
+          fi
+
+          echo "Quality Gate passed."
