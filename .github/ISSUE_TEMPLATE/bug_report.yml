@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a reproducible problem with the toolkit.
+body:
+  - type: markdown
+    attributes:
+      value: "Do not report vulnerabilities here. Use private vulnerability reporting in the Security tab. Remove secrets and private camera data."
+  - type: input
+    id: version
+    attributes:
+      label: Toolkit version or commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Python, Jetson model, sensor, JetPack/L4T, capture backend, resolution and FPS where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Provide a minimal example or commands.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics and logs
+      description: Include relevant output and any workaround; remove credentials and private data.

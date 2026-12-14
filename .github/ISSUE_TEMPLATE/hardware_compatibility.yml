@@ -1,0 +1,40 @@
+name: Hardware compatibility report
+description: Share reproducible physical hardware validation results.
+body:
+  - type: input
+    id: revision
+    attributes:
+      label: Toolkit version or commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and operating environment
+      description: Include Jetson board, sensor, JetPack/L4T, Python, power mode, cooling and relevant runtime versions.
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Capture and workload configuration
+      description: Include CPU/GPU backend, sensor mode, resolution, FPS, streaming and inference configuration if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: procedure
+    attributes:
+      label: Reproduction commands and test duration
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Results and evidence
+      description: Include actual pass/fail results, metrics, sanitized logs, and skipped tests. Do not upload private footage or engine caches.
+    validations:
+      required: true
+  - type: textarea
+    id: limitations
+    attributes:
+      label: Known limitations and deviations
