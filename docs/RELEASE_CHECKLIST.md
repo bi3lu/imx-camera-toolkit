@@ -78,7 +78,7 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 - Confirm the release build emits a CycloneDX SBOM and every third-party GitHub
   Action remains pinned to a full commit SHA.
 - Build native CUDA interop with hardening enabled and verify `GNU_RELRO`,
-  `BIND_NOW`, and a non-executable stack; exercise the opt-in ASan/UBSan build.
+  `BIND_NOW`, and a non-executable stack; run the [Jetson native teardown diagnostics](../imx_camera_toolkit/_internal/inference/README.md#jetson-native-teardown-diagnostics) and archive the complete process results.
 - Create a signed tag only after both CI workflows pass.
 - Never publish or share cached TensorRT `.engine` files as portable assets.
 

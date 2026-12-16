@@ -227,3 +227,42 @@ IMX_TENSORRT_INTEGRATION=1 \
 ```
 
 ONNX Runtime is a test-only reference and is not used by `TensorRTRunner`.
+
+## Jetson native teardown diagnostics
+
+Run from the repository root using the Jetson parity test environment, with
+the CSI camera available exclusively. Build the hardened Release module using
+the normal build procedure. Build a second module outside the package tree,
+using the same Python environment and CUDA architecture. For Orin Nano:
+
+```bash
+cmake -S native -B "$RUN/san" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=87 \
+  -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" -DIMX_CAMERA_ENABLE_SANITIZERS=ON
+cmake --build "$RUN/san" --verbose
+IMX_CAMERA_SENSOR=IMX219 IMX_CAMERA_SENSOR_ID=0 bash tests/hardware/native_teardown.sh \
+  "$RUN"/san/_cuda_interop*.so "$HARDENED_MODULE" "$RUN/teardown"
+```
+
+Set `RUN` to an existing evidence directory and `HARDENED_MODULE` to the
+absolute path of the normal extension. Use a fresh output directory per run.
+Retain both build logs and CMake caches. The driver records library identities,
+loader initialization order, per-process diagnostics, JUnit and exit statuses.
+It loads ASan before libstdc++ so C++ exception interception is available at
+ONNX Runtime import. Each case gets a fresh interpreter and a 180-second
+deadline. The hardened control runs without sanitizer preloads.
+
+The earlier parity assertions passed before ASan reported a malloc/delete
+mismatch in process exit handlers. The allocation stack entered
+`fnet::String::String` during GStreamer plugin loading. The bridge owns a
+GstBuffer reference and its descriptor mapping. It destroys CUDA surface
+objects, unregisters the CUDA graphics resource, unmaps EGL, then unmaps and
+unrefs the buffer. The archived trace does not identify a bridge allocation.
+
+Compare the bare interpreter, ONNX import, bridge import, direct vendor
+library load, and physical capture/close with the two parity runs. A matching
+stack in the vendor-only process isolates that failure from toolkit capture.
+Keep the gate open until instrumented physical parity completes through exit
+with zero status and clean diagnostics, or the release owner explicitly records
+a disposition for a verified upstream issue. Record package versions and repeat
+the matrix after any dependency change. Use the normal binary for timings.
