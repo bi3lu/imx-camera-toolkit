@@ -25,6 +25,7 @@ import httpx
 import pytest
 from anyio import create_task_group, fail_after
 
+from tests.hardware.browser_playback import observe_playback
 from tests.hardware.mcp_inference_benchmark_app import Trial, model_digest, model_shape
 
 if TYPE_CHECKING:
@@ -870,17 +871,8 @@ def demo_command(script: Path, closed: Path, args: list[str]) -> list[str]:
     ]
 
 
-def test_shared_demo_with_active_hls(
-    jetson: tuple[Path, Path, Path], free_tcp_port: int
-) -> None:
-    """Decode production media while using real MCP tools from the example."""
-    model, evidence, cache = jetson
-    ffmpeg = shutil.which("ffmpeg")
-    assert ffmpeg, "install ffmpeg to verify actual HLS decoding"
-    target = evidence / "demo"
-    target.mkdir()
-    write_json(target / "environment.json", describe_environment(model))
-    closed = target / "closed"
+def demo_arguments(model: Path, cache: Path, port: int, transport: str) -> list[str]:
+    """Build the camera and model configuration shared by the browser trials."""
     key = os.getenv("IMX_MCP_MODEL_PUBLIC_KEY")
     if key is None:
         assert os.getenv("IMX_MCP_ALLOW_UNSIGNED_MODEL") == "1"
@@ -903,15 +895,31 @@ def test_shared_demo_with_active_hls(
         "--precision",
         os.getenv("IMX_MCP_PRECISION", "fp16"),
         "--port",
-        str(free_tcp_port),
+        str(port),
         "--transport",
-        "hls",
+        transport,
         "--enable-snapshot",
         *trust,
     ]
     name = os.getenv("IMX_MCP_INPUT_NAME")
     if name:
         args.extend(["--input-name", name])
+
+    return args
+
+
+def test_shared_demo_with_active_hls(
+    jetson: tuple[Path, Path, Path], free_tcp_port: int
+) -> None:
+    """Decode production media while using real MCP tools from the example."""
+    model, evidence, cache = jetson
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg, "install ffmpeg to verify actual HLS decoding"
+    target = evidence / "demo"
+    target.mkdir()
+    write_json(target / "environment.json", describe_environment(model))
+    closed = target / "closed"
+    args = demo_arguments(model, cache, free_tcp_port, "hls")
 
     async def scenario() -> None:
         """Observe media progress, freshness, and the result at the GPU JPEG gate."""
@@ -1015,6 +1023,40 @@ def test_shared_demo_with_active_hls(
                     assert snapshot == "snapshot_unavailable:timing_unavailable"
                 finally:
                     await reader.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=300))
+    assert closed.exists(), "example did not finish its lifespan after MCP EOF"
+
+
+def test_shared_demo_browser_playback(
+    jetson: tuple[Path, Path, Path], free_tcp_port: int
+) -> None:
+    """Verify late browser playback, concurrent tools and cleanup on MCP EOF."""
+    mode = os.getenv("IMX_MCP_BROWSER_MODE")
+    if mode is None:
+        pytest.skip("set IMX_MCP_BROWSER_MODE and start local geckodriver")
+    assert mode in {"interactive", "headless"}
+    model, evidence, cache = jetson
+    target = evidence / f"browser-{mode}"
+    target.mkdir()
+    closed = target / "closed"
+    args = demo_arguments(model, cache, free_tcp_port, "webrtc")
+    command = demo_command(_ROOT / "examples/mcp_inference_app.py", closed, args)
+
+    async def scenario() -> None:
+        """Share one camera process between the MCP and browser clients."""
+        async with (
+            sdk_process(command, target) as client,
+            httpx.AsyncClient(trust_env=False, timeout=3) as http,
+        ):
+            await client.list_tools()
+            await observe_playback(
+                client,
+                http,
+                f"http://127.0.0.1:{free_tcp_port}",
+                mode,
+                target / "observations.jsonl",
+            )
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=300))
     assert closed.exists(), "example did not finish its lifespan after MCP EOF"

@@ -235,3 +235,24 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         assert overload["post_overload_status"] == "ok"
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=40))
+
+
+@pytest.mark.integration
+def test_browser_playback_requires_decoder_and_element_progress() -> None:
+    """Reject packet-only, cross-session and stalled video observations."""
+    from tests.hardware.browser_playback import playback_advanced
+
+    rtc = {"generation": 1, "framesDecoded": 8, "packetsReceived": 100}
+    first = {"rtc": rtc, "width": 1280, "height": 720, "time": 1.0, "paused": False}
+    later = first | {"rtc": rtc | {"framesDecoded": 12}, "time": 1.5}
+    assert playback_advanced(first, later)
+    for stalled in (
+        later | {"rtc": None},
+        later | {"rtc": rtc | {"packetsReceived": 200}},
+        later | {"rtc": rtc | {"framesDecoded": None}},
+        later | {"rtc": {"generation": 2, "framesDecoded": 50}},
+        later | {"width": 0},
+        later | {"time": 1.0},
+        later | {"paused": True},
+    ):
+        assert not playback_advanced(first, stalled)

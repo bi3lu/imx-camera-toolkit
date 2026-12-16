@@ -46,7 +46,7 @@
     let connecting = false;
     let stopped = false;
     let lastMediaProgressAt = performance.now();
-    let lastPacketsReceived = 0;
+    let lastPlaybackTime = 0;
 
     class HttpError extends Error {
       constructor(statusCode, message) {
@@ -73,6 +73,7 @@
 
     function closeSession() {
       clearTimers();
+      delete video.dataset.webrtc;
       const oldClientId = clientId;
       clientId = null;
       candidateCursor = 0;
@@ -155,17 +156,22 @@
       let packetsReceived = 0;
       let bytesReceived = 0;
       let framesReceived = 0;
-      let framesDecoded = 0;
+      let framesDecoded = null;
+      let codec = null;
       let packetsLost = 0;
       let jitterMs = null;
       let rttMs = null;
-      for (const report of (await activePeer.getStats()).values()) {
+      const stats = await activePeer.getStats();
+      for (const report of stats.values()) {
         if (report.type === "inbound-rtp" &&
             (report.kind ?? report.mediaType) === "video") {
           packetsReceived += report.packetsReceived || 0;
           bytesReceived += report.bytesReceived || 0;
           framesReceived += report.framesReceived || 0;
-          framesDecoded += report.framesDecoded || 0;
+          if (Number.isFinite(report.framesDecoded)) {
+            framesDecoded = (framesDecoded ?? 0) + report.framesDecoded;
+          }
+          codec = stats.get(report.codecId)?.mimeType ?? codec;
           packetsLost += report.packetsLost || 0;
           if (Number.isFinite(report.jitter)) jitterMs = report.jitter * 1000;
         }
@@ -175,17 +181,22 @@
         }
       }
       if (sessionGeneration !== generation || peer !== activePeer) return;
-      if (packetsReceived > lastPacketsReceived) {
+      if (video.videoWidth > 0 && video.currentTime > lastPlaybackTime) {
         lastMediaProgressAt = performance.now();
-        lastPacketsReceived = packetsReceived;
+        lastPlaybackTime = video.currentTime;
       }
       const idleSeconds = (performance.now() - lastMediaProgressAt) / 1000;
-      let mediaState = packetsReceived > 0 ? "active" : "starting";
+      let mediaState = lastPlaybackTime > 0 ? "active" : "starting";
       if (idleSeconds > 4) mediaState = packetsReceived > 0 ? "stalled" : "failed";
+      video.dataset.webrtc = JSON.stringify({
+        generation: sessionGeneration, signaling: activePeer.signalingState,
+        ice: activePeer.iceConnectionState, connection: activePeer.connectionState,
+        codec, packetsReceived, bytesReceived, framesReceived, framesDecoded
+      });
       status.textContent =
         `WebRTC: ${activePeer.connectionState}; media ${mediaState}; ` +
         `packets ${packetsReceived}; bytes ${bytesReceived}; ` +
-        `frames ${framesReceived}/${framesDecoded}; idle ${idleSeconds.toFixed(1)}s`;
+        `frames ${framesReceived}/${framesDecoded ?? "?"}; idle ${idleSeconds.toFixed(1)}s`;
       request(`/api/preview/webrtc/${activeClientId}/feedback`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -193,7 +204,7 @@
           packets_received: packetsReceived,
           bytes_received: bytesReceived,
           frames_received: framesReceived,
-          frames_decoded: framesDecoded,
+          frames_decoded: framesDecoded ?? 0,
           packets_lost: packetsLost,
           jitter_ms: jitterMs,
           rtt_ms: rttMs
@@ -273,7 +284,7 @@
       });
       connecting = false;
       lastMediaProgressAt = performance.now();
-      lastPacketsReceived = 0;
+      lastPlaybackTime = 0;
       pollCandidates(sessionGeneration);
       updateMediaStats(sessionGeneration);
     }

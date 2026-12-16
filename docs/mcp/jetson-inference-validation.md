@@ -54,11 +54,10 @@ required. Save any model-specific parity tolerances before running the checks.
 Run these groups serially. The stock demo test uses one real MCP client and a
 loopback HLS client. It fetches new segments around the tool calls and decodes
 a video frame with FFmpeg. It also checks fresh and stale mapped results, the
-GPU JPEG timing rejection, and clean subprocess exit after MCP EOF. Test
-interactive playback using the [demo browser procedure](../MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera)
-and record browser version, transport, active playback during tool calls,
-and startup/shutdown observations. The automated test covers HLS delivery
-and decoding. The existing Jetson WebRTC gate covers the peer roundtrip.
+GPU JPEG timing rejection, and clean subprocess exit after MCP EOF. Run the
+[browser playback trial](#browser-playback-during-inference) separately to
+verify WebRTC in the shipped page. Keep the GStreamer peer roundtrip as a
+separate measurement.
 
 The parity tests use the generated dynamic fixture and the operator model.
 Set `IMX_MCP_PARITY_MODEL_SHA256` to the previously recorded ONNX digest
@@ -96,6 +95,51 @@ Review skips and nonzero exit statuses from each group. Reserve at least 75
 minutes plus time for CUDA interop, TensorRT engine preparation, Argus
 startup, and the browser check. Each evidence subdirectory is created once.
 Use a new evidence root for a retry and preserve the first attempt.
+
+## Browser playback during inference
+
+On Jetson, complete the device setup above. In a terminal in the graphical
+desktop session, start a Firefox-compatible geckodriver with
+`geckodriver --host 127.0.0.1 --port 4444`. Keep it running for both trials.
+Use the same installed Firefox, model, encoder and display configuration.
+In the configured test shell, run each command and retain both exit statuses.
+
+```bash
+browser_test=tests/hardware/test_mcp_inference_jetson.py::test_shared_demo_browser_playback
+IMX_MCP_BROWSER_MODE=interactive uv run --no-sync pytest -v "$browser_test"
+IMX_MCP_BROWSER_MODE=headless uv run --no-sync pytest -v "$browser_test"
+```
+
+The test opens the shipped page after encoding starts. Each mode writes
+`browser-<mode>/observations.jsonl` under `IMX_MCP_EVIDENCE_DIR`. Inspect the
+first positive decoder sample and two samples in the same session with rising
+decoded frames, positive dimensions and advancing video time around successful
+`camera_status` and fresh `inference_latest` calls. Navigation away must release
+the peer within five seconds. The `closed` marker records normal return after
+MCP EOF. Check the accompanying server log for one camera start and shutdown.
+
+For an interactive trial on the deployment network, open the deployed preview
+in the target browser while its MCP client polls those tools. Record the
+browser/version, network path and transport. In the console of the authenticated
+preview page, sample the following before and after the calls, then close the
+tab and check that the server's active client count returns to baseline.
+
+```javascript
+const v = document.querySelector("#preview");
+const sample = () => ({
+  rtc: JSON.parse(v.dataset.webrtc ?? "null"),
+  width: v.videoWidth, height: v.videoHeight, seconds: v.currentTime
+});
+sample()
+```
+
+If playback stalls, locate the first stage without progress in the trace:
+signaling, ICE, sender RTP, inbound packets, decode, then video clock.
+Record advertised H.264 capability and negotiated codec where available.
+A missing decoder counter leaves decode unverified. Report interactive and
+headless outcomes separately and retain failed attempts with their logs.
+The local demo binds to loopback; the network trial uses the configured
+deployment's preview origin.
 
 ## Profiles and workloads
 
