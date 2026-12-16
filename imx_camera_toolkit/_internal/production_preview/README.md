@@ -237,6 +237,12 @@ when ICE itself is connected. HLS counts segment gaps observed by each browser.
 The legacy `frames_sent` property is deprecated and retains frame/access-unit
 units; use `frames_pushed` or `rtp_packets_sent` explicitly.
 
+The bundled WebRTC player reports media activity from the video clock and
+visible frame dimensions. Its video element exposes the current session’s
+signaling, ICE, codec and inbound RTP counters in `dataset.webrtc` after
+negotiation. A missing decoder counter is recorded as `null`.
+[Browser playback trial](../../../docs/mcp/jetson-inference-validation.md#browser-playback-during-inference)
+
 The no-camera tests validate pipeline caps, encoder selection, transport
 sharing, metrics, safe HLS paths, and CUDA overlay dispatch. Run the opt-in
 Jetson acceptance test with an ONNX model to measure 720p/30 production

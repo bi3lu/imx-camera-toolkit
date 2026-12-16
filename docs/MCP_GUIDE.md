@@ -228,5 +228,8 @@ observations in the physical release check. The [CPU observer](#run-the-example-
 is the available path for a timed MCP JPEG.
 [GPU JPEG timing decision](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
 
+To verify a late WebRTC join and playback during MCP calls, run the
+[browser playback trial](mcp/jetson-inference-validation.md#browser-playback-during-inference).
+
 Run the physical demo check, model parity tests, and matched performance trials
 in the same Jetson session. [Jetson MCP inference validation](mcp/jetson-inference-validation.md)
