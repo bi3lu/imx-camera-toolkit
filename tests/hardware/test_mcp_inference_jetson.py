@@ -18,6 +18,7 @@ from importlib import import_module
 from importlib.metadata import version
 from math import ceil
 from pathlib import Path
+from statistics import median
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any
 
@@ -304,6 +305,39 @@ async def timed_call(
     calls.setdefault(tool, []).append((elapsed_ms, outcome))
 
 
+async def decode_frame(ffmpeg: str, media: bytes) -> tuple[bool, bytes]:
+    """Decode one in-memory HLS frame and bound the decoder lifetime."""
+    decoder = await asyncio.create_subprocess_exec(
+        ffmpeg,
+        "-v",
+        "error",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-f",
+        "framehash",
+        "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        decoded, errors = await asyncio.wait_for(decoder.communicate(media), timeout=10)
+    finally:
+        if decoder.returncode is None:
+            decoder.kill()
+            await decoder.wait()
+    frame_decoded = decoder.returncode == 0 and any(
+        line.startswith(b"0,") for line in decoded.splitlines()
+    )
+    return frame_decoded, errors
+
+
 async def run_trial(
     directory: Path,
     trial: Trial,
@@ -314,11 +348,17 @@ async def run_trial(
     overload: bool = False,
 ) -> dict[str, Any]:
     """Run one complete trial and flush its evidence before judging thresholds."""
+    ffmpeg = None
+    if trial.preview:
+        ffmpeg = shutil.which("ffmpeg")
+        assert ffmpeg, "install ffmpeg to verify actual HLS decoding"
     directory.mkdir()
     write_json(directory / "trial.json", {**asdict(trial)})
     command = [*_APP_COMMAND, str(directory), str(model), str(cache)]
     calls: dict[str, list[tuple[float, str]]] = {}
     reader = None
+    first_media = last_media = b""
+    decoded: dict[str, bool] = {}
     after_overload = None
     recovery_ms = None
     launched = monotonic_ns()
@@ -396,7 +436,13 @@ async def run_trial(
 
                 async def fetch() -> None:
                     """Keep one HLS session delivering throughout the window."""
-                    await preview_client.poll()
+                    nonlocal first_media, last_media
+                    media = await preview_client.poll()
+                    if media:
+                        if not first_media:
+                            first_media = media
+                        else:
+                            last_media = media
 
                 work.append((4, fetch))
 
@@ -412,6 +458,13 @@ async def run_trial(
                 await asyncio.sleep(0.4)
                 after_overload = tool_outcome(await client.call_tool("camera_status"))
 
+        if ffmpeg is not None:
+            for label, payload in (("first", first_media), ("last", last_media)):
+                decoded[label] = False
+                if payload:
+                    decoded[label], errors = await decode_frame(ffmpeg, payload)
+                    if errors:
+                        (directory / f"decoder-{label}.log").write_bytes(errors)
     finally:
         closed = (directory / "closed").exists()
         transport = {
@@ -422,6 +475,7 @@ async def run_trial(
                     "segments": reader.segments,
                     "bytes": reader.bytes,
                     "missing": reader.missing,
+                    "decoded": decoded,
                 }
             ),
             "calls": calls,
@@ -464,6 +518,7 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
             )
     output: dict[str, Any] = {
         "elapsed_seconds": elapsed,
+        "post_overload_status": report["post_overload_status"],
         "capture_fps": captured / elapsed,
         "jpeg_fps": (last["jpeg_frames"] - first["jpeg_frames"]) / elapsed,
         "capture_drop_pct": 100 * drops / max(1, captured + drops),
@@ -542,6 +597,7 @@ def check_trial(
         checks["encode_fps"] = metrics["encode_fps"] >= _LIMITS["minimum_encode_fps"]
         checks["encoder_resolved"] = bool(metrics["encoder"])
         checks["active_hls"] = delivery["segments"] >= max(1, seconds // 2)
+        checks["hls_decode"] = delivery["decoded"] == {"first": True, "last": True}
         checks["hls_asset_errors"] = delivery["missing"] == 0
     if trial.inference:
         checks["inference_health"] = (
@@ -559,6 +615,7 @@ def check_trial(
     if overload:
         data = metrics["tools"].get("inference_latest", {})
         outcomes = data.get("outcomes", {})
+        checks["post_overload_status"] = metrics["post_overload_status"] == "ok"
         checks["overload_offered_load"] = data.get("count", 0) >= seconds * 45
         checks["overload_admission"] = (
             outcomes.get("rate_limited", 0) > 0
@@ -730,6 +787,34 @@ def describe_environment(model: Path | None) -> dict[str, object]:
 
 
 @pytest.mark.benchmark
+def test_gpu_overload_preflight(jetson: tuple[Path, Path, Path]) -> None:
+    """Check the combined overload path before committing to the full matrix."""
+    model, evidence, cache = jetson
+    target = evidence / "preflight"
+    target.mkdir()
+    seconds = 15
+    write_json(
+        target / "environment.json",
+        {
+            **describe_environment(model),
+            "window_seconds": seconds,
+            "release_duration_met": False,
+        },
+    )
+    trial = Trial("gpu", jpeg=True, inference=True, preview=True, mcp=True)
+    report = asyncio.run(
+        run_trial(target / "gpu-overload", trial, model, cache, seconds, overload=True)
+    )
+    metrics = summary(report)
+    issues = check_trial(metrics, trial, seconds, overload=True)
+    write_json(
+        target / "summary.json",
+        {"metrics": metrics, "failures": issues, "passed": not issues},
+    )
+    assert not issues, "\n".join(issues)
+
+
+@pytest.mark.benchmark
 def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
     """Compare real CPU/GPU paths, concurrent mapper traffic, and overload."""
     model, evidence, cache = jetson
@@ -759,8 +844,6 @@ def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
         )
         metrics = summary(result)
         issues = check_trial(metrics, trial, seconds, overload=overload)
-        if overload and result["post_overload_status"] != "ok":
-            issues.append("post_overload_status")
         failures.extend(f"{name}: {issue}" for issue in issues)
         rows[name] = {"metrics": metrics, "failures": issues, "passed": not issues}
         write_json(target / "summary.json", rows)
@@ -806,14 +889,35 @@ def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
     assert not failures, "\n".join(failures)
 
 
+def soak_growth(samples: list[dict[str, Any]]) -> tuple[float, int]:
+    """Compare median RSS and peak descriptors in the first and last five minutes."""
+    span = 300_000_000_000
+    head = [
+        sample for sample in samples if sample["at_ns"] < samples[0]["at_ns"] + span
+    ]
+    tail = [
+        sample for sample in samples if sample["at_ns"] > samples[-1]["at_ns"] - span
+    ]
+    rss_growth = median(s["rss_kib"] for s in tail) - median(s["rss_kib"] for s in head)
+    fd_growth = max(s["fd_count"] for s in tail) - max(s["fd_count"] for s in head)
+    return rss_growth, fd_growth
+
+
 @pytest.mark.benchmark
 def test_mcp_inference_soak(jetson: tuple[Path, Path, Path]) -> None:
     """Watch resource growth during sustained preview and inference polling."""
     model, evidence, cache = jetson
     target = evidence / "soak"
     target.mkdir()
-    write_json(target / "environment.json", describe_environment(model))
     seconds = int(os.getenv("IMX_MCP_SOAK_SECONDS", "3600"))
+    write_json(
+        target / "environment.json",
+        {
+            **describe_environment(model),
+            "soak_seconds": seconds,
+            "release_duration_met": seconds >= 3600,
+        },
+    )
     assert 600 <= seconds <= 7200
     trial = Trial("gpu", jpeg=True, inference=True, preview=True, mcp=True)
 
@@ -828,16 +932,7 @@ def test_mcp_inference_soak(jetson: tuple[Path, Path, Path]) -> None:
     issues = check_trial(metrics, trial, seconds)
     restart = summary(restarted)
     issues.extend(f"restart: {issue}" for issue in check_trial(restart, trial, 10))
-    samples = report["resources"]
-    chunk = min(300, len(samples) // 4)
-    head, tail = samples[:chunk], samples[-chunk:]
-    # Compare per-window medians so a transient allocator high-water mark
-    # cannot masquerade as a persistent rise or hide a later descriptor leak.
-    rss_growth = (
-        sorted(s["rss_kib"] for s in tail)[chunk // 2]
-        - sorted(s["rss_kib"] for s in head)[chunk // 2]
-    )
-    fd_growth = max(s["fd_count"] for s in tail) - max(s["fd_count"] for s in head)
+    rss_growth, fd_growth = soak_growth(report["resources"])
     if rss_growth > _LIMITS["soak_rss_growth_kib"]:
         issues.append("rss_growth")
     if fd_growth > _LIMITS["soak_fd_growth"]:
@@ -971,36 +1066,7 @@ def test_shared_demo_with_active_hls(
 
                     snapshot = tool_outcome(await client.call_tool("camera_snapshot"))
                     next_media = await reader.wait_media()
-                    decoder = await asyncio.create_subprocess_exec(
-                        ffmpeg,
-                        "-v",
-                        "error",
-                        "-f",
-                        "mpegts",
-                        "-i",
-                        "pipe:0",
-                        "-map",
-                        "0:v:0",
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "framehash",
-                        "pipe:1",
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    try:
-                        decoded, errors = await asyncio.wait_for(
-                            decoder.communicate(next_media), timeout=10
-                        )
-                    finally:
-                        if decoder.returncode is None:
-                            decoder.kill()
-                            await decoder.wait()
-                    frame_decoded = decoder.returncode == 0 and any(
-                        line.startswith(b"0,") for line in decoded.splitlines()
-                    )
+                    frame_decoded, errors = await decode_frame(ffmpeg, next_media)
                     write_json(
                         target / "observations.json",
                         {

@@ -287,10 +287,16 @@ async def measure(
     sampler.start()
     try:
         before = counters()
-        samples = [{"at_ns": monotonic_ns(), **resources()}]
-        while monotonic_ns() < stop:
-            await asyncio.sleep(min(1.0, max(0.0, (stop - monotonic_ns()) / 1e9)))
-            samples.append({"at_ns": monotonic_ns(), **resources()})
+        samples = []
+        with (directory / "resources.jsonl").open("x", buffering=1) as journal:
+            while True:
+                sample = {"at_ns": monotonic_ns(), **resources()}
+                samples.append(sample)
+                journal.write(json.dumps(sample, allow_nan=False) + "\n")
+                remaining = (stop - monotonic_ns()) / 1e9
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(1.0, remaining))
         after = counters()
     finally:
         gpu = sampler.stop()
