@@ -208,6 +208,11 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         assert metrics["gpu_percent"] == 42.0
         assert loaded["stop"]["preview"]["stream"]["profile_level_id"] == "42001f"
         assert metrics["preview_delivery"]["segments"] > 0
+        assert metrics["preview_delivery"]["decoded"] == {"first": True, "last": True}
+        journal = tmp_path / "loaded" / "resources.jsonl"
+        assert [
+            json.loads(line) for line in journal.read_text().splitlines()
+        ] == loaded["resources"]
         assert metrics["inference_mean_ms"] == 0.5 and metrics["inference_p95_ms"] == 1
         assert metrics["off_worker_calls"] == metrics["duplicate_sequences"] == 0
         assert metrics["tools"]["inference_latest"]["outcomes"].keys() == {"ok"}
@@ -234,7 +239,38 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         assert calls["rate_limited"] > 0
         assert overload["post_overload_status"] == "ok"
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=40))
+        overload_metrics = benchmark.summary(overload)
+        overload_metrics["preview_delivery"]["decoded"]["last"] = False
+        overload_metrics["post_overload_status"] = "rate_limited"
+        issues = benchmark.check_trial(overload_metrics, loaded_trial, 2, overload=True)
+        assert {"post_overload_status", "hls_decode"} <= set(issues)
+
+    with (
+        patch(
+            "tests.hardware.test_mcp_inference_jetson.shutil.which",
+            return_value="ffmpeg",
+        ),
+        patch.object(benchmark, "decode_frame", return_value=(True, b"")) as decoder,
+    ):
+        asyncio.run(asyncio.wait_for(scenario(), timeout=40))
+        assert decoder.await_count == 6
+
+
+@pytest.mark.integration
+def test_soak_growth_uses_elapsed_time_and_even_sample_medians() -> None:
+    """Exclude middle spikes and average both central values for even windows."""
+    samples = [
+        {"at_ns": second * 10**9, "rss_kib": rss, "fd_count": descriptors}
+        for second, rss, descriptors in (
+            (0, 100, 4),
+            (299, 110, 6),
+            (300, 999, 99),
+            (3300, 999, 99),
+            (3301, 120, 8),
+            (3600, 150, 5),
+        )
+    ]
+    assert benchmark.soak_growth(samples) == (30, 2)
 
 
 @pytest.mark.integration

@@ -82,19 +82,40 @@ uv run --no-sync pytest -v -s \
   tests/hardware/test_mcp_inference_jetson.py::test_shared_demo_with_active_hls \
   2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/functional.log"
 
-uv run --no-sync pytest -v -s \
-  tests/hardware/test_mcp_inference_jetson.py::test_matched_mcp_performance \
-  2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/matched.log"
+# Continue only with the model digest and precision that passed parity.
+run_gpu_trial() {
+  local name="$1" test="$2" status=0
+  uv run --no-sync pytest -v -s --no-cov \
+    --junitxml="$IMX_MCP_EVIDENCE_DIR/$name.xml" \
+    "tests/hardware/test_mcp_inference_jetson.py::$test" \
+    2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/$name.log" || status=$?
+  printf '%s\n' "$status" > "$IMX_MCP_EVIDENCE_DIR/$name.exit"
+  return "$status"
+}
 
-uv run --no-sync pytest -v -s \
-  tests/hardware/test_mcp_inference_jetson.py::test_mcp_inference_soak \
-  2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/soak.log"
+export IMX_MCP_WINDOW_SECONDS=30 IMX_MCP_REPEATS=3 IMX_MCP_SOAK_SECONDS=3600
+run_gpu_trial preflight test_gpu_overload_preflight &&
+  run_gpu_trial matched test_matched_mcp_performance &&
+  run_gpu_trial soak test_mcp_inference_soak
 ```
 
 Review skips and nonzero exit statuses from each group. Reserve at least 75
 minutes plus time for CUDA interop, TensorRT engine preparation, Argus
 startup, and the browser check. Each evidence subdirectory is created once.
 Use a new evidence root for a retry and preserve the first attempt.
+
+The 15-second preflight uses the combined GPU profile and the same overload
+checks as the matrix. It can warm the engine cache. Its results are diagnostic
+only. A failure stops the sequence. Keep the failed attempt and use a new
+evidence directory for a retry.
+
+Each HLS window retains the first and last nonempty polls in memory. After
+the server exits, FFmpeg must decode one frame from each of two distinct
+polls. This keeps decoder work outside the timed interval. Check
+`transport.json` for both results and inspect any decoder logs. The
+line-buffered `resources.jsonl` preserves completed samples if the trial
+aborts. Only a complete `window.json` and a passing summary count toward
+acceptance. Check the duration flags separately.
 
 ## Browser playback during inference
 
