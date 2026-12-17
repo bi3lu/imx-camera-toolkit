@@ -93,7 +93,7 @@ Record the full candidate SHA, workflow run links, artifact hashes, date and rev
 | Cached inference | Attach both precision reports from the [operator-model parity procedure](mcp/jetson-inference-validation.md#run-the-tests) and require the selected release profile to pass. Attach matched baseline/loaded trial JSON, overload recovery and a 1–2 hour soak with RSS and capture counters. The operator records the model, runtime, power mode and cooling. Missing or failed trials block performance and sustained-operation claims for that configuration. |
 | Remote HTTP | The deployment operator and security reviewer approve the actual issuer, second-machine TLS client, subject isolation, audit and limits using the remote procedure below. Keep remote deployment unverified until the signed-off report and physical trials are available. |
 
-The Jetson artifact includes the checked-out SHA, hardware metadata, JUnit reports with skip reasons and a standalone four-row capture benchmark JSON on a successful run. Review partial uploads alongside the job result. Run the longer inference and remote procedures separately and attach their JSON to the same candidate record.
+Follow the [JUnit export procedure](#export-sanitized-jetson-junit-reports) before sharing operator reports. The Jetson artifact includes the checked-out SHA, hardware metadata, JUnit reports with skip reasons and a standalone four-row capture benchmark JSON on a successful run. Review partial uploads alongside the job result. Run the longer inference and remote procedures separately and attach their JSON to the same candidate record.
 
 - Review the [compatibility matrix](MCP_COMPATIBILITY.md) against the candidate and refresh the evidence required by the [release policy](adr/ADR-mcp-release-policy.md).
 
@@ -234,3 +234,37 @@ compare against that baseline.
   rejected reset and observer denial while the application's consumers run.
   Correlate the committed revision and field names with the durable audit
   result. See the [control contract](mcp/README.md#remote-live-camera-controls).
+
+### Export sanitized Jetson JUnit reports
+
+On the workstation, keep the original reports, logs and checksums private.
+Use only trusted local pytest XML. Set `RAW` to the original report directory,
+`EXPORT` to a new directory outside it and `PRIVATE_LIST` to a private UTF-8
+file outside both directories. List one exact value per line, including checkout
+and temporary paths, usernames and any sensitive values in output or parameters.
+The [exporter](../tests/hardware/sanitize_junit.py) masks suite hostnames
+automatically. It matches literal decoded values, so review encoded variants
+and any free text separately.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir "$EXPORT"
+  for report in "$RAW"/*.xml; do
+    python3 tests/hardware/sanitize_junit.py "$report" "$EXPORT/${report##*/}" \
+      --redactions "$PRIVATE_LIST"
+  done
+)
+```
+
+Check every report against its pytest log for case outcomes, counts and elapsed
+time. Keep retries separate. Review skip reasons and tracebacks for private
+data. Sanitize companion files separately. Avoid global replacements on
+serialized XML. If only damaged exports survive, preserve the original archive,
+document any targeted recovery in a separate copy and reconcile it with logs.
+
+After review, generate and verify `SHA256SUMS` over the final exported files
+excluding the manifest itself. Archive the directory with its manifest, then
+record and verify the archive SHA-256 separately. Verify the manifest again
+after extraction before sharing.
