@@ -7,6 +7,9 @@ import base64
 import json
 import os
 import sys
+import traceback
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +32,7 @@ from imx_camera_toolkit._internal.mcp.snapshot_adapter import CameraSnapshotAdap
 from imx_camera_toolkit.inference import InferenceResult, TensorOutput
 
 if TYPE_CHECKING:
+    from mcp import Client
     from mcp_types import CallToolResult
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
@@ -180,7 +184,10 @@ async def _serve(profile: str) -> None:
             await serve_camera_stdio(host, enabled_tools=_TOOLS, grants=grants)
 
     expected_reads = {"inference": 1, "latest": 2}
-    assert inference.reads == expected_reads.get(profile, 0)
+    expected = expected_reads.get(profile, 0)
+    assert (
+        inference.reads == expected
+    ), f"{profile}: expected {expected} inference reads, got {inference.reads}"
     if profile in {"default", "observer", "denied"}:
         assert camera.reads == 0
     if profile == "rate":
@@ -192,6 +199,26 @@ async def _serve(profile: str) -> None:
 def _server_args(profile: str) -> list[str]:
     """Run this test module's synthetic server using the client's interpreter."""
     return [str(Path(__file__).resolve()), profile]
+
+
+@asynccontextmanager
+async def _inference_client(profile: str, tmp_path: Path) -> AsyncIterator[Client]:
+    """Check the child's read assertions after the SDK closes its stdio pipes."""
+    from mcp import Client, StdioServerParameters
+
+    report = tmp_path / "server-result.txt"
+    server = StdioServerParameters(
+        command=sys.executable, args=[*_server_args(profile), str(report)], cwd=_ROOT
+    )
+    try:
+        async with Client(server) as client:
+            yield client
+    finally:
+        if report.is_file():
+            outcome = report.read_text(encoding="utf-8")
+            assert outcome == "ok", outcome
+
+    assert report.is_file(), f"{profile}: server exited without reporting read counts"
 
 
 def _error(result: CallToolResult, code: str) -> dict[str, Any]:
@@ -211,10 +238,15 @@ def _error(result: CallToolResult, code: str) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-def test_sdk_inference_status_requires_its_own_grant() -> None:
+@pytest.mark.parametrize(
+    "profile", ("default", "inference-denied", "inference-unconfigured", "inference")
+)
+def test_sdk_inference_status_requires_its_own_grant(
+    profile: str, tmp_path: Path
+) -> None:
     """Exercise inference discovery, policy, validation and the safe projection."""
     pytest.importorskip("mcp")
-    from mcp import Client, MCPError, StdioServerParameters
+    from mcp import MCPError
     from mcp_types import INVALID_PARAMS, TextContent
 
     fixtures = json.loads(
@@ -227,126 +259,113 @@ def test_sdk_inference_status_requires_its_own_grant() -> None:
     )
 
     async def scenario() -> None:
-        for profile in (
-            "default",
-            "inference-denied",
-            "inference-unconfigured",
-            "inference",
-        ):
-            server = StdioServerParameters(
-                command=sys.executable, args=_server_args(profile), cwd=_ROOT
-            )
-            async with Client(server) as client:
-                tools = (await client.list_tools()).tools
-                with pytest.raises(MCPError) as hidden:
-                    await client.call_tool("inference_latest")
-                assert hidden.value.error.code == INVALID_PARAMS
-                if profile == "default":
-                    assert _INFERENCE_STATUS not in {tool.name for tool in tools}
-                    with pytest.raises(MCPError) as disabled:
-                        await client.call_tool(_INFERENCE_STATUS)
-                    assert disabled.value.error == hidden.value.error
-                elif profile == "inference-denied":
-                    assert not tools
-                    _error(
-                        await client.call_tool(_INFERENCE_STATUS, {"other": 1}),
-                        "permission_denied",
-                    )
-                else:
-                    assert [tool.name for tool in tools] == [_INFERENCE_STATUS]
-                    assert tools[0].input_schema["additionalProperties"] is False
-                    _error(
-                        await client.call_tool(_INFERENCE_STATUS, {"other": 1}),
-                        "invalid_argument",
-                    )
-                    result = await client.call_tool(_INFERENCE_STATUS)
-                    if profile == "inference-unconfigured":
-                        _error(result, "inference_not_configured")
-                        continue
-                    output_schema = tools[0].output_schema
-                    assert output_schema is not None
-                    assert set(output_schema["required"]) == set(expected)
-                    assert result.is_error is False
-                    assert result.structured_content == expected
-                    assert len(result.content) == 1
-                    block = result.content[0]
-                    assert isinstance(block, TextContent)
-                    assert json.loads(block.text) == expected
+        async with _inference_client(profile, tmp_path) as client:
+            tools = (await client.list_tools()).tools
+            with pytest.raises(MCPError) as hidden:
+                await client.call_tool("inference_latest")
+            assert hidden.value.error.code == INVALID_PARAMS
+            if profile == "default":
+                assert _INFERENCE_STATUS not in {tool.name for tool in tools}
+                with pytest.raises(MCPError) as disabled:
+                    await client.call_tool(_INFERENCE_STATUS)
+                assert disabled.value.error == hidden.value.error
+            elif profile == "inference-denied":
+                assert not tools
+                _error(await client.call_tool(_INFERENCE_STATUS), "permission_denied")
+                _error(
+                    await client.call_tool(_INFERENCE_STATUS, {"other": 1}),
+                    "permission_denied",
+                )
+            else:
+                assert [tool.name for tool in tools] == [_INFERENCE_STATUS]
+                assert tools[0].input_schema["additionalProperties"] is False
+                _error(
+                    await client.call_tool(_INFERENCE_STATUS, {"other": 1}),
+                    "invalid_argument",
+                )
+                result = await client.call_tool(_INFERENCE_STATUS)
+                if profile == "inference-unconfigured":
+                    _error(result, "inference_not_configured")
+                    return
+                output_schema = tools[0].output_schema
+                assert output_schema is not None
+                assert set(output_schema["required"]) == set(expected)
+                assert result.is_error is False
+                assert result.structured_content == expected
+                assert len(result.content) == 1
+                block = result.content[0]
+                assert isinstance(block, TextContent)
+                assert json.loads(block.text) == expected
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
 @pytest.mark.integration
-def test_sdk_inference_latest_checks_grant_and_freshness() -> None:
+@pytest.mark.parametrize("profile", ("latest-denied", "latest"))
+def test_sdk_inference_latest_checks_grant_and_freshness(
+    profile: str, tmp_path: Path
+) -> None:
     """Read one authorized mapped sample through the real stdio transport."""
     pytest.importorskip("mcp")
-    from mcp import Client, StdioServerParameters
     from mcp_types import TextContent
 
     async def scenario() -> None:
-        for profile in ("latest-denied", "latest"):
-            server = StdioServerParameters(
-                command=sys.executable, args=_server_args(profile), cwd=_ROOT
+        async with _inference_client(profile, tmp_path) as client:
+            tools = (await client.list_tools()).tools
+            invalid = await client.call_tool(_INFERENCE_LATEST, {"max_age_ms": True})
+
+            if profile == "latest-denied":
+                assert not tools
+                _error(invalid, "permission_denied")
+                _error(await client.call_tool(_INFERENCE_LATEST), "permission_denied")
+                return
+
+            names = {tool.name: tool for tool in tools}
+            assert set(names) == {_INFERENCE_LATEST, "camera_snapshot"}
+            latest_tool = names[_INFERENCE_LATEST]
+            assert (
+                latest_tool.input_schema["properties"]["max_age_ms"]["maximum"]
+                == 10_000
             )
-            async with Client(server) as client:
-                tools = (await client.list_tools()).tools
-                invalid = await client.call_tool(
-                    _INFERENCE_LATEST, {"max_age_ms": True}
-                )
-
-                if profile == "latest-denied":
-                    assert not tools
-                    _error(invalid, "permission_denied")
-                    continue
-
-                names = {tool.name: tool for tool in tools}
-                assert set(names) == {_INFERENCE_LATEST, "camera_snapshot"}
-                latest_tool = names[_INFERENCE_LATEST]
-                assert (
-                    latest_tool.input_schema["properties"]["max_age_ms"]["maximum"]
-                    == 10_000
-                )
-                schema = latest_tool.output_schema
-                assert schema is not None
-                assert set(schema["$defs"]) == {
-                    "InferencePayload",
-                    "InferenceIdentifier",
-                    "InferencePayloadObject",
-                    "InferencePayloadValue",
-                }
-                _error(invalid, "invalid_argument")
-                stale = await client.call_tool(_INFERENCE_LATEST, {"max_age_ms": 4})
-                assert _error(stale, "stale_inference_result")["details"] == {
-                    "age_ms": 5,
-                    "max_age_ms": 4,
-                }
-                ready = await client.call_tool(_INFERENCE_LATEST, {"max_age_ms": 5})
-                assert ready.is_error is False
-                assert ready.structured_content == {
-                    "schema_version": 1,
-                    "status": "ready",
-                    "source_id": "test-camera",
-                    "model_id": "test-model",
-                    "frame_sequence": 3,
-                    "sequence_domain": "raw_capture",
-                    "snapshot_correlation": "unknown",
-                    "age_ms": 5,
-                    "age_clock": "server_monotonic",
-                    "inference_time_ms": 2.5,
-                    "payload_schema": "test.v1",
-                    "payload": {"count": 2},
-                }
-                assert len(ready.content) == 1
-                block = ready.content[0]
-                assert isinstance(block, TextContent)
-                assert json.loads(block.text) == ready.structured_content
-                snapshot = await client.call_tool("camera_snapshot")
-                assert snapshot.is_error is False
-                assert snapshot.structured_content is not None
-                assert snapshot.structured_content["frame_sequence"] == 3
-                assert (
-                    snapshot.structured_content["sequence_domain"] == "jpeg_publication"
-                )
+            schema = latest_tool.output_schema
+            assert schema is not None
+            assert set(schema["$defs"]) == {
+                "InferencePayload",
+                "InferenceIdentifier",
+                "InferencePayloadObject",
+                "InferencePayloadValue",
+            }
+            _error(invalid, "invalid_argument")
+            stale = await client.call_tool(_INFERENCE_LATEST, {"max_age_ms": 4})
+            assert _error(stale, "stale_inference_result")["details"] == {
+                "age_ms": 5,
+                "max_age_ms": 4,
+            }
+            ready = await client.call_tool(_INFERENCE_LATEST, {"max_age_ms": 5})
+            assert ready.is_error is False
+            assert ready.structured_content == {
+                "schema_version": 1,
+                "status": "ready",
+                "source_id": "test-camera",
+                "model_id": "test-model",
+                "frame_sequence": 3,
+                "sequence_domain": "raw_capture",
+                "snapshot_correlation": "unknown",
+                "age_ms": 5,
+                "age_clock": "server_monotonic",
+                "inference_time_ms": 2.5,
+                "payload_schema": "test.v1",
+                "payload": {"count": 2},
+            }
+            assert len(ready.content) == 1
+            block = ready.content[0]
+            assert isinstance(block, TextContent)
+            assert json.loads(block.text) == ready.structured_content
+            snapshot = await client.call_tool("camera_snapshot")
+            assert snapshot.is_error is False
+            assert snapshot.structured_content is not None
+            assert snapshot.structured_content["frame_sequence"] == 3
+            assert snapshot.structured_content["sequence_domain"] == "jpeg_publication"
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
@@ -547,4 +566,12 @@ def test_wire_budget_counts_the_actual_serialized_response() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(_serve(sys.argv[1]))
+    report_path = Path(sys.argv[2]) if len(sys.argv) == 3 else None
+    try:
+        asyncio.run(_serve(sys.argv[1]))
+    except Exception:
+        if report_path is not None:
+            report_path.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
+    if report_path is not None:
+        report_path.write_text("ok", encoding="utf-8")
