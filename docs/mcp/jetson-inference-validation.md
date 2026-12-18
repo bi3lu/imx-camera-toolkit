@@ -117,6 +117,50 @@ line-buffered `resources.jsonl` preserves completed samples if the trial
 aborts. Only a complete `window.json` and a passing summary count toward
 acceptance. Check the duration flags separately.
 
+## Diagnose FP32 parity on Jetson
+
+Use the device setup above. Obtain the expected SHA-256 independently from
+the model owner. Run from a fresh shell without a TF32 environment override.
+Keep the selected release precision unchanged outside the diagnostic subshell.
+Allow time for three independent cold engine builds.
+
+```bash
+(
+  set -eu -o pipefail
+  : "${IMX_MCP_PARITY_MODEL_SHA256:?Set the approved ONNX digest}"
+  export IMX_MCP_PARITY_MODEL_SHA256
+  export IMX_MCP_INPUT_HEIGHT=640 IMX_MCP_INPUT_WIDTH=640
+  export IMX_MCP_COMPARE_TF32=1 IMX_MCP_PRECISION=fp32
+  export IMX_MCP_PARITY_RTOL=0.001 IMX_MCP_PARITY_ATOL=0.001
+  out=$(mktemp -d "$IMX_MCP_EVIDENCE_DIR/fp32.XXXXXX")
+  export IMX_MCP_EVIDENCE_DIR="$out"
+  git rev-parse HEAD > "$out/revision.txt"
+  status=0
+  uv run --no-sync pytest -v -s -ra --no-cov --junitxml="$out/parity.xml" \
+    tests/integration/test_tensorrt_onnx_parity.py 2>&1 | tee "$out/parity.log" || status=$?
+  printf '%s\n' "$status" > "$out/parity.exit"
+  exit "$status"
+)
+```
+
+Require both pytest cases to execute. Keep all three `operator-parity-*.json`
+reports, including failures. Compare `fp32`, `fp16` and `fp32-no-tf32` on
+the same physical frame. Verify identical input hashes, preprocessing, model
+digest, engine metadata, cache misses and runtime versions. Record the engine
+digests. Compare device strides in elements to host strides in bytes using
+the appropriate dtype size. Inspect output ownership and first failing indices.
+Only share reviewed summaries. Keep tensors and engines private.
+
+The diagnostic requires both FP32 arms to pass every named output at the
+declared tolerances. The extra arm explicitly clears TF32 and checks readback.
+A missing flag or failed readback prevents qualification. A flag permits math
+optimizations without proving a specific kernel used them. If both builds
+report TF32 off, the experiment has no TF32 contrast. If only the extra arm
+passes, preserve the default failure and repeat before attributing a cause.
+If both fail, compare intermediate tensors privately with the model owner.
+Keep FP16 qualification separate. This diagnostic never changes the default
+builder policy or authorizes a release precision switch.
+
 ## Browser playback during inference
 
 On Jetson, complete the device setup above. In a terminal in the graphical
