@@ -39,3 +39,16 @@ def test_zero_reference_uses_absolute_tolerance() -> None:
     )
     assert row["passed"] and row["failed_elements"] == 0
     assert row["max_relative_error_nonzero_reference"] is None
+
+
+def test_first_divergence_and_output_ownership() -> None:
+    """Locate a mismatch in a strided view without exporting raw values."""
+    values = np.zeros((2, 4), dtype=np.float32)
+    values[1, 2] = 0.01
+    (row,) = compare_outputs(
+        {"out": values[:, ::2]}, {"out": np.zeros((2, 2))}, rtol=0.001, atol=0.001
+    )
+    assert row["first_failed_index"] == [1, 1]
+    assert row["tensorrt_strides_bytes"] == [16, 8]
+    assert not row["tensorrt_owns_data"]
+    assert row["onnxruntime_owns_data"]

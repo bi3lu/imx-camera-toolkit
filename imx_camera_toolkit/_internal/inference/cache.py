@@ -39,6 +39,7 @@ class EngineCacheMetadata:
     input_name: str
     shape_profile: ShapeProfile
     engine_sha256: str | None = None
+    disable_tf32: bool = False
 
     def __post_init__(self) -> None:
         """Validate all fields used to accept or reject cached bytes."""
@@ -63,6 +64,11 @@ class EngineCacheMetadata:
         if self.precision not in {"fp16", "fp32"}:
             raise InferenceConfigurationError("precision must be fp16 or fp32")
 
+        if not isinstance(self.disable_tf32, bool) or (
+            self.disable_tf32 and self.precision != "fp32"
+        ):
+            raise InferenceConfigurationError("TF32 override requires FP32 precision")
+
         if not self.input_name:
             raise InferenceConfigurationError("input_name must be non-empty")
 
@@ -79,7 +85,8 @@ class EngineCacheMetadata:
     def as_dict(self) -> dict[str, object]:
         """Return deterministic JSON-compatible metadata."""
         return {
-            "schema_version": 2,
+            "schema_version": 3 if self.disable_tf32 else 2,
+            **({"disable_tf32": True} if self.disable_tf32 else {}),
             "onnx_sha256": self.onnx_sha256,
             "tensorrt_version": self.tensorrt_version,
             "compute_capability": list(self.compute_capability),
@@ -92,7 +99,11 @@ class EngineCacheMetadata:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> EngineCacheMetadata:
         """Parse cache metadata while rejecting unknown schema versions."""
-        if value.get("schema_version") != 2:
+        schema = value.get("schema_version")
+        if not (
+            (schema == 2 and "disable_tf32" not in value)
+            or (schema == 3 and value.get("disable_tf32") is True)
+        ):
             raise InferenceConfigurationError("unsupported engine metadata schema")
 
         capability = value.get("compute_capability")
@@ -113,6 +124,7 @@ class EngineCacheMetadata:
                 tensorrt_version=str(value["tensorrt_version"]),
                 compute_capability=tuple(int(item) for item in capability),  # type: ignore[arg-type]
                 precision=str(value["precision"]),
+                disable_tf32=schema == 3,
                 input_name=str(value["input_name"]),
                 shape_profile=ShapeProfile(
                     minimum=tuple(int(item) for item in profile["min"]),

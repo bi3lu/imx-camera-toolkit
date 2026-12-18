@@ -454,3 +454,73 @@ def test_frame_spec_preserves_gpu_capture_identity() -> None:
 
     assert spec.width == 1920
     assert spec.format is FrameFormat.NV12_NVMM
+
+
+def test_tf32_policy_is_part_of_engine_identity(tmp_path: Path) -> None:
+    """Never reuse diagnostic engines under the default policy or vice versa."""
+    shape = (1, 3, 64, 64)
+    default = EngineCacheMetadata(
+        onnx_sha256="a" * 64,
+        tensorrt_version="10.3.0",
+        compute_capability=(8, 7),
+        precision="fp32",
+        input_name="input",
+        shape_profile=ShapeProfile(shape, shape, shape),
+    )
+    strict = replace(default, disable_tf32=True)
+    assert default.as_dict()["schema_version"] == 2
+    assert strict.as_dict()["schema_version"] == 3
+    cache = EngineCache(tmp_path, "model")
+    for policy, other in ((strict, default), (default, strict)):
+        cache.store(b"engine", policy)
+        assert cache.load(policy) == b"engine"
+        assert cache.load(other) is None
+    with pytest.raises(InferenceConfigurationError):
+        replace(strict, precision="fp16")
+    for bad in (
+        {"schema_version": 2},
+        {"disable_tf32": "true"},
+        {"disable_tf32": False},
+    ):
+        with pytest.raises(InferenceConfigurationError):
+            EngineCacheMetadata.from_dict({**strict.as_dict(), **bad})
+
+
+def test_tf32_control_checks_builder_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve defaults and reject unsupported or ineffective flag changes."""
+    from unittest.mock import Mock
+
+    from imx_camera_toolkit.inference import EngineBuildError
+    from tests.integration.parity_metrics import NoTF32Runner, ParityRunner
+
+    trt = ModuleType("tensorrt")
+    flags = ModuleType("BuilderFlag")
+    monkeypatch.setattr(trt, "BuilderFlag", flags, raising=False)
+    shape = (1, 3, 64, 64)
+    default, strict = [
+        cls(
+            tmp_path / "model.onnx",
+            cache_dir=tmp_path,
+            precision="fp32",
+            shape_profile=ShapeProfile(shape, shape, shape),
+        )
+        for cls in (ParityRunner, NoTF32Runner)
+    ]
+    config = Mock()
+    default._configure_tf32(trt, config)
+    assert default.builder_flags["TF32"] is None
+    with pytest.raises(EngineBuildError, match="does not expose"):
+        strict._configure_tf32(trt, config)
+    monkeypatch.setattr(flags, "TF32", 1, raising=False)
+    config.get_flag.return_value = True
+    default._configure_tf32(trt, config)
+    assert default.builder_flags["TF32"] is True
+    config.clear_flag.assert_not_called()
+    with pytest.raises(EngineBuildError, match="did not disable"):
+        strict._configure_tf32(trt, config)
+    config.get_flag.return_value = False
+    strict._configure_tf32(trt, config)
+    config.clear_flag.assert_called_with(1)
+    assert strict.builder_flags["TF32"] is False

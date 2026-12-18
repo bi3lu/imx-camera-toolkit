@@ -189,10 +189,14 @@ Each `.engine` has an adjacent JSON metadata file containing:
 - SHA-256 of the ONNX file;
 - TensorRT version;
 - CUDA compute capability;
-- FP16/FP32 precision;
+- FP16/FP32 precision and any explicit TF32 disable policy;
 - input tensor name;
 - complete dynamic min/opt/max shape profile.
 - SHA-256 of the serialized engine itself.
+
+Default builds keep schema 2. A diagnostic FP32 build with TF32 disabled
+uses schema 3 and requires `disable_tf32: true`. This keeps older readers from
+accepting the diagnostic engine and preserves existing default caches.
 
 The runner deserializes a cache entry only when every field matches. Missing,
 corrupt, empty, or incompatible entries cause an ONNX rebuild and atomic local
@@ -217,13 +221,16 @@ root/process-owned regular files that are not group/world writable.
 
 The opt-in integration test preprocesses one retained IMX camera frame through
 the CUDA interop layer, evaluates the same dynamic ONNX graph with ONNX Runtime
-and TensorRT FP16, and compares its generic `boxes` tensor numerically:
+and TensorRT FP16, and checks channel means, concatenation and the final
+`boxes` reshape in graph order. The first failing stage identifies where the
+generated graph diverges. For operator models use the separate
+[FP32 comparison](../../../docs/mcp/jetson-inference-validation.md#diagnose-fp32-parity-on-jetson).
 
 ```bash
 uv sync --extra preview --extra tensorrt-test
-uv run imx-camera-build-interop
+uv run --no-sync imx-camera-build-interop
 IMX_TENSORRT_INTEGRATION=1 \
-  uv run pytest tests/integration/test_tensorrt_onnx_parity.py
+  uv run --no-sync pytest tests/integration/test_tensorrt_onnx_parity.py
 ```
 
 ONNX Runtime is a test-only reference and is not used by `TensorRTRunner`.
