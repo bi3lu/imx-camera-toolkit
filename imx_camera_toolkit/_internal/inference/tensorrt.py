@@ -44,6 +44,8 @@ class TensorRTRunner:
     ``overlay_factory``.
     """
 
+    _disable_tf32 = False
+
     def __init__(
         self,
         onnx_path: str | Path,
@@ -326,6 +328,7 @@ class TensorRTRunner:
             tensorrt_version=str(trt.__version__),
             compute_capability=interop.compute_capability(),
             precision=self._precision,
+            disable_tf32=self._disable_tf32,
             input_name=input_name,
             shape_profile=self._shape_profile,
         )
@@ -481,6 +484,16 @@ class TensorRTRunner:
 
         return self._numpy
 
+    def _configure_tf32(self, trt: ModuleType, config: Any) -> None:
+        """Keep builder defaults unless a diagnostic runner requires TF32 off."""
+        if self._disable_tf32:
+            flag = getattr(trt.BuilderFlag, "TF32", None)
+            if flag is None:
+                raise EngineBuildError("TensorRT does not expose a TF32 flag")
+            config.clear_flag(flag)
+            if config.get_flag(flag):
+                raise EngineBuildError("TensorRT did not disable TF32")
+
     def _build_engine(self, trt: ModuleType) -> bytes:
         """Parse ONNX and compile one explicit-batch dynamic TensorRT engine."""
         started = time.monotonic()
@@ -530,6 +543,7 @@ class TensorRTRunner:
 
             config.set_flag(trt.BuilderFlag.FP16)
 
+        self._configure_tf32(trt, config)
         profile = builder.create_optimization_profile()
 
         profile.set_shape(
