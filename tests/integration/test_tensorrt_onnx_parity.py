@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from tests.hardware.mcp_inference_benchmark_app import (
     model_digest,
     model_shape,
 )
-from tests.integration.parity_metrics import compare_outputs
+from tests.integration.parity_metrics import NoTF32Runner, ParityRunner, compare_outputs
 
 np = pytest.importorskip("numpy")
 onnx = pytest.importorskip("onnx")
@@ -54,6 +55,8 @@ def _write_dynamic_box_model(path: Path) -> None:
         TensorProto.FLOAT,
         [1, 1, 4],
     )
+    means = helper.make_tensor_value_info("channel_means", TensorProto.FLOAT, [1, 3])
+    flat = helper.make_tensor_value_info("flat_boxes", TensorProto.FLOAT, [1, 4])
     zero = helper.make_tensor("zero", TensorProto.FLOAT, [1, 1], [0.0])
     output_shape = helper.make_tensor(
         "output_shape",
@@ -84,7 +87,7 @@ def _write_dynamic_box_model(path: Path) -> None:
         ],
         "dynamic-box-reference",
         [image],
-        [boxes],
+        [means, flat, boxes],
         [zero, output_shape],
     )
     model = helper.make_model(
@@ -166,7 +169,8 @@ def test_tensorrt_and_onnx_runtime_boxes_match_for_one_nvmm_frame(
             str(model_path),
             providers=["CPUExecutionProvider"],
         )
-        expected_boxes = session.run(["boxes"], {"input": host_input})[0]
+        stages = ["channel_means", "flat_boxes", "boxes"]
+        expected = session.run(stages, {"input": host_input})
 
         runner.prepare(
             FrameSpec(
@@ -177,11 +181,17 @@ def test_tensorrt_and_onnx_runtime_boxes_match_for_one_nvmm_frame(
             )
         )
         result = runner.infer(frame)
-        actual_boxes = np.asarray(
-            next(output.data for output in result.outputs if output.name == "boxes")
-        )
-
-        np.testing.assert_allclose(actual_boxes, expected_boxes, rtol=1e-3, atol=1e-3)
+        actual = {output.name: output.data for output in result.outputs}
+        assert set(actual) == set(stages)
+        for stage, reference in zip(stages, expected, strict=True):
+            np.testing.assert_allclose(
+                actual[stage],
+                reference,
+                rtol=1e-3,
+                atol=1e-3,
+                equal_nan=False,
+                err_msg=stage,
+            )
         assert result.inference_time_ns > 0
         assert result.metadata["cuda_stream"] != 0
         preprocessing = result.metadata["preprocessing"]
@@ -277,14 +287,25 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
     spec = FrameSpec(1280, 720, FrameFormat.NV12_NVMM, MemoryType.NVMM)
     frame = None
     input_digests = []
-    accepted = False
+    arms = [(precision, precision), (diagnostic, diagnostic)]
+    if os.getenv("IMX_MCP_COMPARE_TF32") == "1":
+        arms.append(("fp32-no-tf32", "fp32"))
+    passed = {}
     try:
-        for mode in (precision, diagnostic):
+        for label, mode in arms:
             interop = _ParityInterop()
-            cache = tmp_path / mode
-            runner = make_runner(model, cache, precision=mode, interop=interop)
+            cache = tmp_path / label
+            runner = make_runner(
+                model,
+                cache,
+                precision=mode,
+                interop=interop,
+                runner_type=NoTF32Runner if label == "fp32-no-tf32" else ParityRunner,
+            )
+            assert isinstance(runner, ParityRunner)
             try:
                 runner.prepare(spec)
+                assert not runner.cache_hit, "expected an isolated cold build"
                 if frame is None:
                     backend.open()
                     success, frame = backend.read()
@@ -306,8 +327,14 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                 )
                 observations = compare_outputs(actual, expected, rtol=rel, atol=abs_)
                 (metadata_path,) = cache.glob("*.engine.json")
+                with interop.activate():
+                    bindings = runner.bindings()
                 report = {
                     "precision": mode,
+                    "arm": label,
+                    "builder_flags": runner.builder_flags,
+                    "tf32_override": os.getenv("NVIDIA_TF32_OVERRIDE"),
+                    "bindings": bindings,
                     "model_sha256": digest,
                     "input_shape": model_shape(),
                     "input_sha256": input_digests[-1],
@@ -319,18 +346,30 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                     "onnxruntime": ort.__version__,
                     "outputs": observations,
                 }
-                (evidence / f"operator-parity-{mode}.json").write_text(
-                    json.dumps(report, indent=2, allow_nan=False)
-                )
-                if mode == precision:
-                    accepted = bool(observations) and all(
-                        row["passed"] for row in observations
+                passed[label] = (
+                    bool(observations)
+                    and all(
+                        row["passed"] and row["tensorrt_owns_data"]
+                        for row in observations
                     )
+                    and all(
+                        not np.shares_memory(a, b)
+                        for a, b in itertools.combinations(actual.values(), 2)
+                    )
+                )
+                report["passed"] = passed[label]
+                path = evidence / f"operator-parity-{label}.json"
+                with path.open("x", encoding="utf-8") as output_file:
+                    json.dump(report, output_file, indent=2, allow_nan=False)
             finally:
                 runner.close()
     finally:
         backend.close()
     assert (
-        input_digests[0] == input_digests[1]
+        len(set(input_digests)) == 1
     ), "prepared input changed across precision profiles"
-    assert accepted, f"operator parity failed for {precision}; see {evidence}"
+    required = {precision}
+    if "fp32-no-tf32" in passed:
+        required.update(("fp32", "fp32-no-tf32"))
+    failures = sorted(label for label in required if not passed[label])
+    assert not failures, f"operator parity failed for {failures}; see {evidence}"
