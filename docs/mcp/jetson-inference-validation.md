@@ -63,8 +63,9 @@ The parity tests use the generated dynamic fixture and the operator model.
 Set `IMX_MCP_PARITY_MODEL_SHA256` to the previously recorded ONNX digest
 when reproducing an operator result. Use a fresh evidence directory for each run.
 The operator check runs both precisions on one physical frame and feeds ONNX
-Runtime a copy of the input binding consumed by each engine. Both input hashes
+Runtime a copy of the input binding consumed by each engine. All prepared input hashes
 must match. Archive `operator-parity-fp16.json` and `operator-parity-fp32.json`.
+For FP16 also archive `operator-parity-fp16-cached.json`.
 Each records engine identity, preprocessing, output shapes, finite ranges,
 failed element counts, and maximum absolute and relative errors. Relative error
 excludes zero references, which are still checked against the absolute tolerance.
@@ -116,6 +117,51 @@ polls. This keeps decoder work outside the timed interval. Check
 line-buffered `resources.jsonl` preserves completed samples if the trial
 aborts. Only a complete `window.json` and a passing summary count toward
 acceptance. Check the duration flags separately.
+
+## Qualify FP16 on Jetson
+
+Use the device setup above and the independently approved ONNX digest.
+Use a fresh evidence directory for each attempt. Keep the original failure.
+
+```bash
+(
+  set -eu -o pipefail
+  : "${IMX_MCP_PARITY_MODEL_SHA256:?Set the approved ONNX digest}"
+  export IMX_MCP_PARITY_MODEL_SHA256
+  export IMX_MCP_INPUT_HEIGHT=640 IMX_MCP_INPUT_WIDTH=640
+  export IMX_MCP_PRECISION=fp16 IMX_MCP_COMPARE_TF32=0
+  export IMX_MCP_PARITY_RTOL=0.02 IMX_MCP_PARITY_ATOL=0.02
+  out=$(mktemp -d "$IMX_MCP_EVIDENCE_DIR/fp16.XXXXXX")
+  export IMX_MCP_EVIDENCE_DIR="$out"
+  git rev-parse HEAD > "$out/revision.txt"
+  status=0
+  uv run --no-sync pytest -v -s -ra --no-cov --junitxml="$out/parity.xml" \
+    tests/integration/test_tensorrt_onnx_parity.py 2>&1 | tee "$out/parity.log" || status=$?
+  printf '%s\n' "$status" > "$out/parity.exit"
+  exit "$status"
+)
+```
+
+Require exit zero and two executed, passing cases. Check both FP16 reports
+for zero nonfinite pairs and zero failed elements on every named output.
+The first runner must build with FP16 enabled. A second runner must reuse
+the same serialized engine without rebuilding (`builder_flags` is null).
+Require all `checks` to pass, including the engine file digest, runtime
+version, GPU compute capability, shape profile, bindings, preprocessing,
+prepared input digest and exact repeatability of outputs.
+
+For rank two and above, `failed_channels` groups failures by the last axis
+(the six channels for a 1×8400×6 output). Each affected channel reports
+the index of the largest finite failing absolute error, or the first
+nonfinite pair if there are no finite failures. Interpret the axis using
+the graph layout. Check input and binding differences before attributing
+errors to precision. If only replay diverges, investigate reuse and stream
+synchronization. If both FP16 runs agree but fail against ONNX Runtime,
+compare the FP32 diagnostic on the same input. A passing FP32 result alone
+cannot identify a faulty operation or qualify FP16. Keep performance sign-off
+blocked until the approved profile passes. Record the board, sensor, power
+mode, JetPack/L4T, commands and actual results alongside the revision.
+Share sanitized evidence only, excluding tensors, models and engines.
 
 ## Diagnose FP32 parity on Jetson
 
