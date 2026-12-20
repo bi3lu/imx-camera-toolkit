@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import os
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,10 @@ import pytest
 from imx_camera_toolkit import FrameFormat, GpuFrame, MemoryType
 from imx_camera_toolkit._internal.camera.backends import GpuGStreamerCaptureBackend
 from imx_camera_toolkit._internal.camera.pipeline import build_gpu_gstreamer_pipeline
+from imx_camera_toolkit._internal.inference.cache import (
+    EngineCacheMetadata,
+    sha256_file,
+)
 from imx_camera_toolkit._internal.inference.interop import (
     CudaBuffer,
     CudaStream,
@@ -26,7 +31,12 @@ from tests.hardware.mcp_inference_benchmark_app import (
     model_digest,
     model_shape,
 )
-from tests.integration.parity_metrics import NoTF32Runner, ParityRunner, compare_outputs
+from tests.integration.parity_metrics import (
+    NoTF32Runner,
+    ParityRunner,
+    compare_outputs,
+    fp16_replay_checks,
+)
 
 np = pytest.importorskip("numpy")
 onnx = pytest.importorskip("onnx")
@@ -288,13 +298,18 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
     frame = None
     input_digests = []
     arms = [(precision, precision), (diagnostic, diagnostic)]
+    if precision == "fp16":
+        arms.insert(1, ("fp16-cached", "fp16"))
     if os.getenv("IMX_MCP_COMPARE_TF32") == "1":
         arms.append(("fp32-no-tf32", "fp32"))
+    cold: dict[str, Any] = {}
+    cold_outputs: dict[str, Any] = {}
     passed = {}
     try:
         for label, mode in arms:
             interop = _ParityInterop()
-            cache = tmp_path / label
+            replay = label == "fp16-cached"
+            cache = tmp_path / ("fp16" if replay else label)
             runner = make_runner(
                 model,
                 cache,
@@ -305,7 +320,8 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
             assert isinstance(runner, ParityRunner)
             try:
                 runner.prepare(spec)
-                assert not runner.cache_hit, "expected an isolated cold build"
+                if not replay:
+                    assert not runner.cache_hit, "expected an isolated cold build"
                 if frame is None:
                     backend.open()
                     success, frame = backend.read()
@@ -329,7 +345,7 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                 (metadata_path,) = cache.glob("*.engine.json")
                 with interop.activate():
                     bindings = runner.bindings()
-                report = {
+                report: dict[str, Any] = {
                     "precision": mode,
                     "arm": label,
                     "builder_flags": runner.builder_flags,
@@ -357,6 +373,29 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                         for a, b in itertools.combinations(actual.values(), 2)
                     )
                 )
+                if mode == "fp16" and precision == "fp16":
+                    shape = model_shape()
+                    identity = EngineCacheMetadata(
+                        onnx_sha256=digest,
+                        tensorrt_version=str(import_module("tensorrt").__version__),
+                        compute_capability=interop.compute_capability(),
+                        precision=mode,
+                        input_name=input_name,
+                        shape_profile=ShapeProfile(shape, shape, shape),
+                        engine_sha256=sha256_file(runner.engine_cache_path),
+                    )
+                    checks = {
+                        "metadata_matches": report["engine"] == identity.as_dict()
+                    }
+                    if replay:
+                        checks.update(
+                            fp16_replay_checks(cold, report, cold_outputs, actual)
+                        )
+                    else:
+                        cold = report
+                        cold_outputs = actual
+                    report["checks"] = checks
+                    passed[label] = passed[label] and all(checks.values())
                 report["passed"] = passed[label]
                 path = evidence / f"operator-parity-{label}.json"
                 with path.open("x", encoding="utf-8") as output_file:
@@ -369,6 +408,8 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
         len(set(input_digests)) == 1
     ), "prepared input changed across precision profiles"
     required = {precision}
+    if precision == "fp16":
+        required.add("fp16-cached")
     if "fp32-no-tf32" in passed:
         required.update(("fp32", "fp32-no-tf32"))
     failures = sorted(label for label in required if not passed[label])

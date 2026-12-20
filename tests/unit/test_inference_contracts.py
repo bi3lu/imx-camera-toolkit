@@ -510,12 +510,14 @@ def test_tf32_control_checks_builder_readback(
     ]
     config = Mock()
     default._configure_tf32(trt, config)
+    assert default.builder_flags is not None
     assert default.builder_flags["TF32"] is None
     with pytest.raises(EngineBuildError, match="does not expose"):
         strict._configure_tf32(trt, config)
     monkeypatch.setattr(flags, "TF32", 1, raising=False)
     config.get_flag.return_value = True
     default._configure_tf32(trt, config)
+    assert default.builder_flags is not None
     assert default.builder_flags["TF32"] is True
     config.clear_flag.assert_not_called()
     with pytest.raises(EngineBuildError, match="did not disable"):
@@ -523,4 +525,5 @@ def test_tf32_control_checks_builder_readback(
     config.get_flag.return_value = False
     strict._configure_tf32(trt, config)
     config.clear_flag.assert_called_with(1)
+    assert strict.builder_flags is not None
     assert strict.builder_flags["TF32"] is False
