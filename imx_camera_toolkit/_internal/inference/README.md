@@ -223,7 +223,9 @@ The opt-in integration test preprocesses one retained IMX camera frame through
 the CUDA interop layer, evaluates the same dynamic ONNX graph with ONNX Runtime
 and TensorRT FP16, and checks channel means, concatenation and the final
 `boxes` reshape in graph order. The first failing stage identifies where the
-generated graph diverges. For operator models use the separate
+generated graph diverges. For operator models verify
+[FP16 cold and cached parity](../../../docs/mcp/jetson-inference-validation.md#qualify-fp16-on-jetson)
+and use the separate
 [FP32 comparison](../../../docs/mcp/jetson-inference-validation.md#diagnose-fp32-parity-on-jetson).
 
 ```bash
