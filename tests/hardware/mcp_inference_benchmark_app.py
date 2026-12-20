@@ -92,13 +92,14 @@ def make_runner(
     *,
     interop: InteropRuntime | None = None,
     precision: str | None = None,
+    runner_type: type[TensorRTRunner] = TensorRTRunner,
 ) -> TensorRTRunner:
     """Prepare a comparable operator-supplied model and trust configuration."""
     key = os.getenv("IMX_MCP_MODEL_PUBLIC_KEY")
     if bool(key) == (os.getenv("IMX_MCP_ALLOW_UNSIGNED_MODEL") == "1"):
         raise ValueError("select one model trust mode for the benchmark")
     shape = model_shape()
-    return TensorRTRunner(
+    return runner_type(
         model,
         cache_dir=cache,
         input_name=os.getenv("IMX_MCP_INPUT_NAME") or None,
