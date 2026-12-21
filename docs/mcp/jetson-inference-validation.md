@@ -49,6 +49,56 @@ required. Save any model-specific parity tolerances before running the checks.
 `IMX_MCP_PARITY_RTOL` and `IMX_MCP_PARITY_ATOL` default to 0.02 in FP16 and
 0.001 in FP32.
 
+## Check cold and warm startup on Jetson
+
+The HLS and Firefox tests run the [setup command](../MCP_GUIDE.md#prepare-the-model-and-runtime-on-jetson)
+in a separate child with a 1200 s limit before starting the 300 s demo scenario.
+Inference benchmark trials also prepare before their measured launch. The SDK
+initialize timeout stays at 240 s. A setup failure stops the trial. Preserve
+its log and exit status, including the first timeout.
+
+With the environment above, run this Bash function for HLS. After starting
+[geckodriver](#browser-playback-during-inference), repeat with
+`check_startup interactive` and `check_startup headless`. Each invocation
+creates a private parent with an initially absent sibling cache and separate
+evidence directories. Keep the engine cache on the target.
+
+```bash
+check_startup() (
+  set -euo pipefail
+  local root test attempt status
+  root=$(mktemp -d "${TMPDIR:-/tmp}/imx-startup.XXXXXX")
+  echo "$root"
+  test=test_shared_demo_with_active_hls
+  if [[ "$1" != hls ]]; then
+    export IMX_MCP_BROWSER_MODE="$1"
+    test=test_shared_demo_browser_playback
+  fi
+  for attempt in cold warm; do
+    export IMX_MCP_EVIDENCE_DIR="$root/$attempt"
+    mkdir "$IMX_MCP_EVIDENCE_DIR"
+    git rev-parse HEAD > "$IMX_MCP_EVIDENCE_DIR/revision.txt"
+    status=0
+    uv run --no-sync pytest -v -s --no-cov \
+      "tests/hardware/test_mcp_inference_jetson.py::$test" \
+      2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/test.log" || status=$?
+    echo "$status" > "$IMX_MCP_EVIDENCE_DIR/test.exit"
+    if (( status != 0 )); then exit "$status"; fi
+  done
+)
+check_startup hls
+```
+
+Require a passing test in each attempt. Check `prepare.log` for model
+verification, lookup, build and deserialization times and a change from
+`cache_hit=False` to `True`. Check `server.log` for cached deserialization,
+camera open and no build. Compare `prepare.json` (setup duration and exit code,
+null on timeout), `initialize.json` (SDK startup including process launch),
+and `startup.json` (first fresh tool response after initialize and total from
+setup start). All durations use monotonic nanoseconds. Record environment,
+commands, expected and actual outcomes and sanitized logs for each attempt.
+Exclude credentials, private paths, models, engines and recordings.
+
 ## Run the tests
 
 Run these groups serially. The stock demo test uses one real MCP client and a

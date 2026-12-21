@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from math import isfinite
 from pathlib import Path
 from types import ModuleType
@@ -32,6 +33,16 @@ from .model_security import ModelManifest, verify_signed_model
 
 OverlayFactory = Callable[[tuple[TensorOutput, ...]], Iterable[object]]
 LOGGER = logging.getLogger(__name__)
+
+
+@contextmanager
+def _phase(name: str) -> Iterator[None]:
+    """Record elapsed preparation time even when a stage fails."""
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        LOGGER.info("phase=%s elapsed_ns=%d", name, time.monotonic_ns() - started)
 
 
 class TensorRTRunner:
@@ -66,6 +77,7 @@ class TensorRTRunner:
         interop: InteropRuntime | None = None,
         tensorrt_module: ModuleType | None = None,
         numpy_module: ModuleType | None = None,
+        require_cached_engine: bool = False,
         require_signed_model: bool = False,
         public_key_path: str | Path | None = None,
         manifest_path: str | Path | None = None,
@@ -89,6 +101,7 @@ class TensorRTRunner:
         self._interop = interop
         self._trt = tensorrt_module
         self._numpy = numpy_module
+        self._require_cached_engine = require_cached_engine
         self._require_signed_model = require_signed_model
         self._public_key_path = (
             None if public_key_path is None else Path(public_key_path)
@@ -120,6 +133,8 @@ class TensorRTRunner:
                 "input_name must be a non-empty string or None"
             )
 
+        if not isinstance(self._require_cached_engine, bool):
+            raise InferenceConfigurationError("require_cached_engine must be a boolean")
         if not isinstance(self._require_signed_model, bool):
             raise InferenceConfigurationError("require_signed_model must be a boolean")
         if self._require_signed_model and self._public_key_path is None:
@@ -288,20 +303,26 @@ class TensorRTRunner:
                 f"ONNX model does not exist: {self._onnx_path}"
             )
 
-        manifest: ModelManifest | None = None
+        with _phase("model_verification"):
+            manifest: ModelManifest | None = None
 
-        if self._public_key_path is not None:
-            manifest = verify_signed_model(
-                self._onnx_path,
-                self._public_key_path,
-                manifest_path=self._manifest_path,
-                signature_path=self._signature_path,
-            )
-
-            if self._input_name is not None and self._input_name not in manifest.inputs:
-                raise InferenceConfigurationError(
-                    "configured input_name is absent from the signed model manifest"
+            if self._public_key_path is not None:
+                manifest = verify_signed_model(
+                    self._onnx_path,
+                    self._public_key_path,
+                    manifest_path=self._manifest_path,
+                    signature_path=self._signature_path,
                 )
+
+                if (
+                    self._input_name is not None
+                    and self._input_name not in manifest.inputs
+                ):
+                    raise InferenceConfigurationError(
+                        "configured input_name is absent from the signed model manifest"
+                    )
+
+            digest = sha256_file(self._onnx_path)
 
         self._model_manifest = manifest
 
@@ -324,7 +345,7 @@ class TensorRTRunner:
             )
 
         metadata = EngineCacheMetadata(
-            onnx_sha256=sha256_file(self._onnx_path),
+            onnx_sha256=digest,
             tensorrt_version=str(trt.__version__),
             compute_capability=interop.compute_capability(),
             precision=self._precision,
@@ -333,40 +354,42 @@ class TensorRTRunner:
             shape_profile=self._shape_profile,
         )
 
-        engine_bytes = self._cache.load(metadata)
-        self._cache_hit = engine_bytes is not None
+        with _phase("cache_lookup"):
+            engine_bytes = self._cache.load(metadata)
+        self._cache_hit = False
         logger = trt.Logger(trt.Logger.WARNING)
         runtime = trt.Runtime(logger)
+        engine = None
 
-        if engine_bytes is None:
-            LOGGER.info("TensorRT engine cache miss: %s", self._cache.engine_path)
-            engine_bytes = self._build_engine(trt)
-            LOGGER.info("storing TensorRT engine cache: %s", self._cache.engine_path)
-            self._cache.store(engine_bytes, metadata)
+        if engine_bytes is not None:
+            with _phase("deserialize_cached"):
+                engine = runtime.deserialize_cuda_engine(engine_bytes)
 
-        else:
-            LOGGER.info(
-                "deserializing cached TensorRT engine: %s",
-                self._cache.engine_path,
-            )
+            self._cache_hit = engine is not None
 
-        engine = runtime.deserialize_cuda_engine(engine_bytes)
-
-        if engine is None and self._cache_hit:
-            LOGGER.warning(
-                "cached TensorRT engine could not be deserialized; rebuilding"
-            )
-            self._cache_hit = False
-            engine_bytes = self._build_engine(trt)
-            LOGGER.info(
-                "storing rebuilt TensorRT engine cache: %s",
-                self._cache.engine_path,
-            )
-            self._cache.store(engine_bytes, metadata)
-            engine = runtime.deserialize_cuda_engine(engine_bytes)
+            if engine is None:
+                LOGGER.warning("TensorRT rejected the cached engine")
 
         if engine is None:
-            raise EngineBuildError("TensorRT could not deserialize engine bytes")
+            if self._require_cached_engine:
+                raise EngineBuildError(
+                    "No usable cached TensorRT engine. Prepare the model first "
+                    "with require_cached_engine=False and the same profile."
+                )
+
+            LOGGER.info("TensorRT engine cache miss")
+
+            with _phase("build"):
+                engine_bytes = self._build_engine(trt)
+
+            with _phase("deserialize_built"):
+                engine = runtime.deserialize_cuda_engine(engine_bytes)
+
+            if engine is None:
+                raise EngineBuildError("TensorRT could not deserialize engine bytes")
+
+            LOGGER.info("storing TensorRT engine cache: %s", self._cache.engine_path)
+            self._cache.store(engine_bytes, metadata)
 
         context = engine.create_execution_context()
 

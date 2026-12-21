@@ -203,6 +203,12 @@ corrupt, empty, or incompatible entries cause an ONNX rebuild and atomic local
 replacement. Engine files must not be copied between Jetsons or TensorRT
 versions without this validation.
 
+For a time-limited startup, prepare once with the default build policy, close
+that runner, then set `require_cached_engine=True` on the serving runner.
+This preserves signature and compatibility checks. A miss or rejected engine
+raises `EngineBuildError` without starting a build. Repeat the original setup
+to repair the cache. See the [two-phase MCP launch](../../../docs/MCP_GUIDE.md#prepare-the-model-and-runtime-on-jetson).
+
 Cache directories must be owned by root or the process and use `0700`/`0750`;
 engine and metadata files use `0600`/`0640`. Symlinks, unexpected ownership,
 permissions, metadata, or engine digests make the entry untrusted and cause a

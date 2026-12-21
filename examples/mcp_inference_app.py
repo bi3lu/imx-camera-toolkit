@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+import os
 import socket
+import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 
 import uvicorn
 from anyio import create_task_group, fail_after
@@ -98,6 +102,11 @@ def main() -> None:
     trust.add_argument("--public-key", type=Path, help="verify the signed ONNX model")
     trust.add_argument("--allow-unsigned-model", action="store_true")
     parser.add_argument("--cache-dir", type=Path, default=Path(".cache/mcp-inference"))
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="verify and prepare the engine before launching the MCP client",
+    )
     parser.add_argument("--input-name")
     parser.add_argument(
         "--input-size",
@@ -128,6 +137,7 @@ def main() -> None:
             input_name=args.input_name,
             shape_profile=ShapeProfile(shape, shape, shape),
             precision=args.precision,
+            require_cached_engine=not args.prepare_only,
             require_signed_model=args.public_key is not None,
             public_key_path=args.public_key,
         )
@@ -143,13 +153,23 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
 
-    camera = GpuCamera(config, video_config=VideoEncoderConfig())
     frame_spec = FrameSpec(
         width=config.output_width,
         height=config.output_height,
         format=FrameFormat.NV12_NVMM,
         memory_type=MemoryType.NVMM,
     )
+    logging.basicConfig(stream=sys.stderr)
+    logging.getLogger("imx_camera_toolkit").setLevel(logging.INFO)
+    if args.prepare_only:
+        # Native TensorRT diagnostics can bypass Python stream redirection.
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        with runner:
+            runner.prepare(frame_spec)
+            print(f"prepared cache_hit={runner.cache_hit}", file=sys.stderr)
+        return
+
+    camera = GpuCamera(config, video_config=VideoEncoderConfig())
     inference = InferenceConsumer(
         camera.subscribe_latest("mcp-demo-inference"), runner, prepared_spec=frame_spec
     )
@@ -158,6 +178,16 @@ def main() -> None:
     async def lifespan() -> AsyncIterator[None]:
         """Prepare the runner, then start one capture and its consumers."""
         with ExitStack() as resources:
+            resources.callback(camera.stop)
+            resources.callback(inference.stop)
+            try:
+                runner.prepare(frame_spec)
+            except Exception:
+                print(
+                    "Check model trust and run --prepare-only with the same arguments before MCP launch.",
+                    file=sys.stderr,
+                )
+                raise
             listener = resources.enter_context(socket.socket())
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", args.port))
@@ -174,10 +204,14 @@ def main() -> None:
             )
             app = create_production_preview_app(preview, manage_server=False)
 
-            resources.callback(camera.stop)
-            resources.callback(inference.stop)
-            runner.prepare(frame_spec)
-            camera.start()
+            started = monotonic_ns()
+            try:
+                camera.start()
+            finally:
+                print(
+                    f"phase=camera_open elapsed_ns={monotonic_ns() - started}",
+                    file=sys.stderr,
+                )
             inference.start()
             resources.callback(preview.stop)
             preview.start()
