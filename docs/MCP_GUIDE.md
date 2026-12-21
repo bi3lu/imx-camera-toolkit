@@ -160,18 +160,40 @@ For `model.onnx`, place its signed `model.manifest.json` and
 `--allow-unsigned-model` for an operator-supplied, trusted local demo model.
 [Signed models and cache policy](../imx_camera_toolkit/_internal/inference/README.md#engine-cache-safety)
 
+Prepare the engine **before starting the MCP client**. On Jetson, run this
+command from the checkout with the same account, model, input name, shape,
+precision, trust policy and absolute cache path as the client. This example
+uses a trusted unsigned fixture. For signed deployments replace
+`--allow-unsigned-model` with `--public-key /absolute/path/to/key.pem` in
+both launches.
+
+```bash
+timeout --kill-after=10s 1200s .venv/bin/python examples/mcp_inference_app.py \
+  /absolute/models/model.onnx --model-id demo-model --allow-unsigned-model \
+  --cache-dir /absolute/private/mcp-inference --prepare-only
+```
+
+Continue only after exit 0. Setup verifies the model, builds or reuses the
+engine, checks its bindings and closes CUDA resources without opening Argus
+or a listener. Check stderr for `prepared cache_hit=False` on a build or
+`True` on reuse. Preserve diagnostics on timeout or failure before retrying.
+The stdio launch verifies the model again and requires a usable cached engine.
+If the cache is missing, incompatible or rejected, correct the reported cause
+and repeat setup. A direct unprepared launch exits before capture.
+
 ### Connect a local MCP client and browser
 
 In a trusted MCP client on the Jetson, configure the executable
 `/absolute/checkout/.venv/bin/python` and the following arguments. Replace the
 paths and model ID. Use a client that launches with dedicated POSIX pipes
-and allows time for the first engine build.
+and omit `--prepare-only` from its server arguments.
 
 ```json
 [
   "/absolute/checkout/examples/mcp_inference_app.py",
   "/absolute/models/model.onnx",
   "--model-id", "demo-model",
+  "--cache-dir", "/absolute/private/mcp-inference",
   "--allow-unsigned-model",
   "--enable-snapshot",
   "--sensor-id", "0",
