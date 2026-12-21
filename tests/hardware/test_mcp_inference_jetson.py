@@ -1083,6 +1083,73 @@ async def demo_client(
         yield client
 
 
+def prepare_preview(target: Path, model: Path, cache: Path, args: list[str]) -> int:
+    """Check isolated cache state and bind a warm replay to its cold engine."""
+    attempt = os.getenv("IMX_MCP_STARTUP_ATTEMPT")
+    environment = describe_environment(model)
+    environment.update(
+        preview_transport=args[args.index("--transport") + 1],
+        requested_video_encoder="auto",
+        attempt=attempt,
+        display_kind=(
+            os.getenv("IMX_MCP_DISPLAY_KIND")
+            if target.name == "browser-interactive"
+            else None
+        ),
+    )
+    write_json(target / "environment.json", environment)
+    if attempt is None:
+        return prepare_demo(target, args)
+    assert attempt in {"cold", "warm"} and target.parent.name == attempt
+    assert cache == target.parent.parent / "mcp-jetson-engine-cache"
+    if attempt == "cold":
+        assert not cache.exists(), "cold attempt needs a new private cache"
+    started = prepare_demo(target, args)
+    engines = list(cache.glob("*.engine"))
+    assert len(engines) == 1
+    assert not engines[0].is_symlink()
+    hits = re.findall(
+        r"^prepared cache_hit=(True|False)$",
+        (target / "prepare.log").read_text(errors="replace"),
+        re.MULTILINE,
+    )
+    assert len(hits) == 1
+    identity = {
+        "engine_sha256": model_digest(engines[0]),
+        "model_sha256": environment["model_sha256"],
+        "precision": environment["precision"],
+        "revision": environment["git"],
+    }
+    write_json(
+        target / "cache.json", {"cache_hit": hits[0] == "True", "identity": identity}
+    )
+    assert (hits[0] == "True") == (attempt == "warm")
+    if attempt == "warm":
+        cold = target.parent.parent / "cold" / target.name / "cache.json"
+        previous = json.loads(cold.read_text())
+        assert not previous["cache_hit"] and previous["identity"] == identity
+    return started
+
+
+def verify_demo_shutdown(target: Path) -> None:
+    """Require clean EOF and reopen the same physical sensor after each matrix row."""
+    assert (
+        target / "closed"
+    ).exists(), "example did not finish its lifespan after MCP EOF"
+    if not os.getenv("IMX_MCP_STARTUP_ATTEMPT"):
+        return
+    from imx_camera_toolkit import CameraConfig, GpuCamera
+
+    camera = GpuCamera(
+        CameraConfig(sensor_id=int(os.getenv("IMX_CAMERA_SENSOR_ID", "0")))
+    )
+    with camera:
+        frame = camera.read(timeout=5)
+        assert frame is not None
+        frame.release()
+    (target.parent / "reopened").touch()
+
+
 def test_shared_demo_with_active_hls(
     jetson: tuple[Path, Path, Path], free_tcp_port: int
 ) -> None:
@@ -1092,10 +1159,8 @@ def test_shared_demo_with_active_hls(
     assert ffmpeg, "install ffmpeg to verify actual HLS decoding"
     target = evidence / "demo"
     target.mkdir()
-    write_json(target / "environment.json", describe_environment(model))
-    closed = target / "closed"
     args = demo_arguments(model, cache, free_tcp_port, "hls")
-    started = prepare_demo(target, args)
+    started = prepare_preview(target, model, cache, args)
 
     async def scenario() -> None:
         """Observe media progress, freshness, and the result at the GPU JPEG gate."""
@@ -1110,9 +1175,33 @@ def test_shared_demo_with_active_hls(
             client.read_timeout_seconds = 2
             async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
                 reader = HLSReader(http, f"http://127.0.0.1:{free_tcp_port}")
+                health = (
+                    (await http.get(reader.base + "/debug/health"))
+                    .raise_for_status()
+                    .json()
+                )
+                joined = monotonic_ns()
                 await reader.open()
                 try:
                     first_media = await reader.wait_media()
+                    decoded, errors = await decode_frame(ffmpeg, first_media)
+                    observed = monotonic_ns()
+                    write_json(
+                        target / "first-decode.json",
+                        {
+                            "encoder_backend": health["encoder_backend"],
+                            "first_decode_after_join_ns": (
+                                observed - joined if decoded else None
+                            ),
+                            "total_to_first_decode_ns": (
+                                observed - started if decoded else None
+                            ),
+                            "decoder_errors": errors.decode(errors="replace"),
+                        },
+                    )
+                    assert decoded, errors.decode(errors="replace")
+                    if os.getenv("IMX_MCP_STARTUP_ATTEMPT"):
+                        assert health["encoder_backend"] == "x264"
                     status = await client.call_tool("camera_status")
                     assert tool_outcome(status) == "ok"
                     assert status.structured_content is not None
@@ -1171,7 +1260,7 @@ def test_shared_demo_with_active_hls(
                     await reader.close()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=300))
-    assert closed.exists(), "example did not finish its lifespan after MCP EOF"
+    verify_demo_shutdown(target)
 
 
 def test_shared_demo_browser_playback(
@@ -1185,10 +1274,8 @@ def test_shared_demo_browser_playback(
     model, evidence, cache = jetson
     target = evidence / f"browser-{mode}"
     target.mkdir()
-    closed = target / "closed"
     args = demo_arguments(model, cache, free_tcp_port, "webrtc")
-    write_json(target / "environment.json", describe_environment(model))
-    started = prepare_demo(target, args)
+    started = prepare_preview(target, model, cache, args)
 
     async def scenario() -> None:
         """Share one camera process between the MCP and browser clients."""
@@ -1203,10 +1290,14 @@ def test_shared_demo_browser_playback(
                 f"http://127.0.0.1:{free_tcp_port}",
                 mode,
                 target / "observations.jsonl",
+                started,
+                expected_encoder=(
+                    "x264" if os.getenv("IMX_MCP_STARTUP_ATTEMPT") else None
+                ),
             )
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=300))
-    assert closed.exists(), "example did not finish its lifespan after MCP EOF"
+    verify_demo_shutdown(target)
 
 
 @pytest.mark.benchmark

@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from time import time_ns
+from time import monotonic_ns, time_ns
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -48,24 +48,35 @@ async def firefox(
         (await driver.delete(path)).raise_for_status()
 
 
+def decoded_frames(sample: dict[str, Any]) -> int:
+    """Return a positive RTC decode count only for an identified session."""
+    rtc = sample.get("rtc")
+    if not isinstance(rtc, dict) or rtc.get("generation") is None:
+        return 0
+    count = rtc.get("framesDecoded")
+    return count if isinstance(count, int) and count > 0 else 0
+
+
 def playback_advanced(first: dict[str, Any], later: dict[str, Any]) -> bool:
-    """Require decoder and video clock progress within one negotiated session."""
-    before, after = first["rtc"], later["rtc"]
+    """Require RTC and clock progress even when Firefox reports zero element frames."""
     return bool(
-        before
-        and after
-        and before["generation"] == after["generation"]
-        and before["framesDecoded"]
-        and after["framesDecoded"]
-        and after["framesDecoded"] > before["framesDecoded"]
+        0 < decoded_frames(first) < decoded_frames(later)
+        and first["rtc"]["generation"] == later["rtc"]["generation"]
         and min(first["width"], first["height"], later["width"], later["height"]) > 0
         and later["time"] > first["time"]
+        and not first["paused"]
         and not later["paused"]
     )
 
 
 async def observe_playback(
-    client: Client, http: httpx.AsyncClient, url: str, mode: str, output: Path
+    client: Client,
+    http: httpx.AsyncClient,
+    url: str,
+    mode: str,
+    output: Path,
+    started: int,
+    expected_encoder: str | None = None,
 ) -> None:
     """Join after encode starts and bracket real camera and inference calls."""
     with fail_after(45):
@@ -95,10 +106,16 @@ async def observe_playback(
                 mode=mode,
                 transport="webrtc",
                 encoded_before_join=health["encoded_frames"],
+                encoder_backend=health["encoder_backend"],
+                driver_version=caps.get("moz:geckodriverVersion"),
             )
+            if expected_encoder:
+                assert health["encoder_backend"] == expected_encoder
             assert caps["moz:headless"] == (mode == "headless")
+            joined = monotonic_ns()
             (await driver.post(session + "/url", json={"url": url})).raise_for_status()
             first = None
+            decoded = False
 
             with fail_after(45):
                 while True:
@@ -106,13 +123,20 @@ async def observe_playback(
                         session + "/execute/sync", json={"script": _SAMPLE, "args": []}
                     )
                     sample = response.raise_for_status().json()["value"]
+                    observed = monotonic_ns()
+                    record(browser_sample=sample)
+                    if not decoded and decoded_frames(sample):
+                        decoded = True
+                        record(
+                            first_decode_after_join_ns=observed - joined,
+                            total_to_first_decode_ns=observed - started,
+                        )
                     health = (
                         (await http.get(url + "/debug/health"))
                         .raise_for_status()
                         .json()
                     )
                     record(
-                        browser_sample=sample,
                         sender=[
                             {
                                 key: peer[key]
@@ -152,17 +176,23 @@ async def observe_playback(
                         and result.get("status") == "ready"
                         and 0 <= result["age_ms"] <= 2000
                     ):
-                        first = sample
-
+                        if not decoded_frames(sample) or sample["paused"]:
+                            first = None
+                        elif (
+                            first is None
+                            or first["rtc"]["generation"] != sample["rtc"]["generation"]
+                            or min(first["width"], first["height"]) <= 0
+                        ):
+                            first = sample
                     else:
                         first = None
 
                     await asyncio.sleep(0.5)
-            (
-                await driver.post(session + "/url", json={"url": "about:blank"})
-            ).raise_for_status()
-
+            leaving = monotonic_ns()
             with fail_after(5):
+                (
+                    await driver.post(session + "/url", json={"url": "about:blank"})
+                ).raise_for_status()
                 while True:
                     health = (
                         (await http.get(url + "/debug/health"))
@@ -171,7 +201,9 @@ async def observe_playback(
                     )
 
                     if health["active_clients"] == 0:
-                        record(disconnected=True)
+                        record(
+                            disconnected=True, peer_removal_ns=monotonic_ns() - leaving
+                        )
                         break
 
                     await asyncio.sleep(0.1)
