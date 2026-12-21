@@ -190,6 +190,9 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         str(Path(__file__).resolve()),
     ]
     monkeypatch.setattr(benchmark, "_APP_COMMAND", command)
+    monkeypatch.setenv("IMX_MCP_ALLOW_UNSIGNED_MODEL", "1")
+    monkeypatch.delenv("IMX_MCP_MODEL_PUBLIC_KEY", raising=False)
+    monkeypatch.setattr(benchmark, "prepare_demo", lambda *_: monotonic_ns())
 
     async def scenario() -> None:
         """Compare isolated synthetic runs through the real trial controller."""
@@ -292,3 +295,37 @@ def test_browser_playback_requires_decoder_and_element_progress() -> None:
         later | {"paused": True},
     ):
         assert not playback_advanced(first, stalled)
+
+
+@pytest.mark.integration
+def test_setup_precedes_client_and_keeps_failed_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound a blocked setup independently and preserve each child outcome."""
+    script = tmp_path / "demo.py"
+    script.write_text(
+        "import sys, threading\n"
+        "assert sys.argv.count('my model.onnx') == 1\n"
+        "assert sys.argv.count('--prepare-only') == 1\n"
+        "if '--blocked' in sys.argv: threading.Event().wait(30)\n"
+        "if '--invalid' in sys.argv: sys.exit(7)\n"
+        "print('prepared', file=sys.stderr)\n"
+    )
+    monkeypatch.setattr(benchmark, "_DEMO", script)
+    args = ["my model.onnx"]
+    for mode in ("blocked", "invalid", "ready"):
+        target = tmp_path / mode
+        target.mkdir()
+        if mode == "blocked":
+            with pytest.raises(subprocess.TimeoutExpired):
+                benchmark.prepare_demo(target, [*args, "--blocked"], timeout=0.5)
+        elif mode == "invalid":
+            with pytest.raises(subprocess.CalledProcessError):
+                benchmark.prepare_demo(target, [*args, "--invalid"], timeout=5)
+        else:
+            assert benchmark.prepare_demo(target, args, timeout=5) <= monotonic_ns()
+            assert (target / "prepare.log").read_text().strip() == "prepared"
+        report = json.loads((target / "prepare.json").read_text())
+        assert report["setup_ns"] > 0
+        assert report["exit_code"] == {"blocked": None, "invalid": 7, "ready": 0}[mode]
+        assert not (target / "closed").exists()

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mcp_types import CallToolResult
 
 _ROOT = Path(__file__).resolve().parents[2]
+_DEMO = _ROOT / "examples/mcp_inference_app.py"
 _APP_COMMAND = [sys.executable, "-m", "tests.hardware.mcp_inference_benchmark_app"]
 _LIMITS = {
     "minimum_capture_fps": 27.0,
@@ -147,11 +148,28 @@ async def sdk_process(command: list[str], output: Path) -> AsyncIterator[Client]
     server = StdioServerParameters(
         command=command[0], args=command[1:], cwd=_ROOT, env=child_environment()
     )
-    with (output / "server.log").open("w") as log:
-        async with Client(
-            stdio_client(server, errlog=log), cache=None, read_timeout_seconds=240
-        ) as client:
-            assert client.protocol_version == "2026-07-28"
+    started = monotonic_ns()
+    with (output / "server.log").open("x") as log:
+        async with AsyncExitStack() as stack:
+            initialized = False
+            try:
+                client = await stack.enter_async_context(
+                    Client(
+                        stdio_client(server, errlog=log),
+                        cache=None,
+                        read_timeout_seconds=240,
+                    )
+                )
+                assert client.protocol_version == "2026-07-28"
+                initialized = True
+            finally:
+                write_json(
+                    output / "initialize.json",
+                    {
+                        "initialize_ns": monotonic_ns() - started,
+                        "initialized": initialized,
+                    },
+                )
             yield client
 
 
@@ -361,6 +379,10 @@ async def run_trial(
     decoded: dict[str, bool] = {}
     after_overload = None
     recovery_ms = None
+    if trial.inference:
+        await asyncio.to_thread(
+            prepare_demo, directory, demo_arguments(model, cache, 8000, "hls")
+        )
     launched = monotonic_ns()
     try:
         async with AsyncExitStack() as stack:
@@ -1003,6 +1025,64 @@ def demo_arguments(model: Path, cache: Path, port: int, transport: str) -> list[
     return args
 
 
+def prepare_demo(target: Path, args: list[str], *, timeout: float = 1200) -> int:
+    """Finish setup before starting any client deadline and retain failed attempts."""
+    with (target / "prepare.log").open("x") as log:
+        started = monotonic_ns()
+        code = None
+        try:
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, str(_DEMO), *args, "--prepare-only"],
+                cwd=_ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                timeout=timeout,
+            )
+            code = result.returncode
+            result.check_returncode()
+        finally:
+            write_json(
+                target / "prepare.json",
+                {
+                    "setup_ns": monotonic_ns() - started,
+                    "exit_code": code,
+                },
+            )
+    return started
+
+
+@asynccontextmanager
+async def demo_client(
+    target: Path, args: list[str], started: int
+) -> AsyncIterator[Client]:
+    """Measure the first fresh mapped response separately from initialization."""
+    command = demo_command(_DEMO, target / "closed", args)
+    async with sdk_process(command, target) as client:
+        initialized = monotonic_ns()
+        with fail_after(20):
+            while True:
+                result = await client.call_tool(
+                    "inference_latest", {"max_age_ms": 2000}
+                )
+                outcome = tool_outcome(result)
+                if outcome == "ok":
+                    break
+                assert outcome == "no_inference_result", outcome
+                await asyncio.sleep(0.25)
+        received = monotonic_ns()
+        assert result.structured_content is not None
+        assert result.structured_content["payload"]["output_count"] > 0
+        write_json(
+            target / "startup.json",
+            {
+                "first_result_after_initialize_ns": received - initialized,
+                "total_to_first_result_ns": received - started,
+            },
+        )
+        yield client
+
+
 def test_shared_demo_with_active_hls(
     jetson: tuple[Path, Path, Path], free_tcp_port: int
 ) -> None:
@@ -1015,11 +1095,11 @@ def test_shared_demo_with_active_hls(
     write_json(target / "environment.json", describe_environment(model))
     closed = target / "closed"
     args = demo_arguments(model, cache, free_tcp_port, "hls")
+    started = prepare_demo(target, args)
 
     async def scenario() -> None:
         """Observe media progress, freshness, and the result at the GPU JPEG gate."""
-        command = demo_command(_ROOT / "examples/mcp_inference_app.py", closed, args)
-        async with sdk_process(command, target) as client:
+        async with demo_client(target, args, started) as client:
             assert {tool.name for tool in (await client.list_tools()).tools} == {
                 "camera_status",
                 "camera_capabilities",
@@ -1107,12 +1187,13 @@ def test_shared_demo_browser_playback(
     target.mkdir()
     closed = target / "closed"
     args = demo_arguments(model, cache, free_tcp_port, "webrtc")
-    command = demo_command(_ROOT / "examples/mcp_inference_app.py", closed, args)
+    write_json(target / "environment.json", describe_environment(model))
+    started = prepare_demo(target, args)
 
     async def scenario() -> None:
         """Share one camera process between the MCP and browser clients."""
         async with (
-            sdk_process(command, target) as client,
+            demo_client(target, args, started) as client,
             httpx.AsyncClient(trust_env=False, timeout=3) as http,
         ):
             await client.list_tools()

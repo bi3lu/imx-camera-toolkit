@@ -92,6 +92,7 @@ def make_runner(
     *,
     interop: InteropRuntime | None = None,
     precision: str | None = None,
+    require_cached_engine: bool = False,
     runner_type: type[TensorRTRunner] = TensorRTRunner,
 ) -> TensorRTRunner:
     """Prepare a comparable operator-supplied model and trust configuration."""
@@ -108,6 +109,7 @@ def make_runner(
             os.getenv("IMX_MCP_PRECISION", "fp16") if precision is None else precision
         ),
         interop=interop,
+        require_cached_engine=require_cached_engine,
         require_signed_model=bool(key),
         public_key_path=Path(key) if key else None,
     )
@@ -361,7 +363,11 @@ async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
         FrameFormat.NV12_NVMM,
         MemoryType.NVMM,
     )
-    runner = MeasuredRunner(make_runner(model, cache)) if trial.inference else None
+    runner = (
+        MeasuredRunner(make_runner(model, cache, require_cached_engine=True))
+        if trial.inference
+        else None
+    )
     inference = None
     if runner is not None:
         assert isinstance(camera, GpuCamera)
