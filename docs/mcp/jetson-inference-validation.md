@@ -57,47 +57,51 @@ Inference benchmark trials also prepare before their measured launch. The SDK
 initialize timeout stays at 240 s. A setup failure stops the trial. Preserve
 its log and exit status, including the first timeout.
 
-With the environment above, run this Bash function for HLS. After starting
-[geckodriver](#browser-playback-during-inference), repeat with
-`check_startup interactive` and `check_startup headless`. Each invocation
-creates a private parent with an initially absent sibling cache and separate
-evidence directories. Keep the engine cache on the target.
+For release validation, use the same clean revision, sensor, ONNX digest,
+precision, Firefox binary and stock encoder settings for all six attempts.
+Start [geckodriver](#browser-playback-during-inference) first. From the
+configured Jetson shell run the following command once for the whole matrix.
 
 ```bash
-check_startup() (
-  set -euo pipefail
-  local root test attempt status
-  root=$(mktemp -d "${TMPDIR:-/tmp}/imx-startup.XXXXXX")
-  echo "$root"
-  test=test_shared_demo_with_active_hls
-  if [[ "$1" != hls ]]; then
-    export IMX_MCP_BROWSER_MODE="$1"
-    test=test_shared_demo_browser_playback
-  fi
-  for attempt in cold warm; do
-    export IMX_MCP_EVIDENCE_DIR="$root/$attempt"
-    mkdir "$IMX_MCP_EVIDENCE_DIR"
-    git rev-parse HEAD > "$IMX_MCP_EVIDENCE_DIR/revision.txt"
-    status=0
-    uv run --no-sync pytest -v -s --no-cov \
-      "tests/hardware/test_mcp_inference_jetson.py::$test" \
-      2>&1 | tee "$IMX_MCP_EVIDENCE_DIR/test.log" || status=$?
-    echo "$status" > "$IMX_MCP_EVIDENCE_DIR/test.exit"
-    if (( status != 0 )); then exit "$status"; fi
-  done
-)
-check_startup hls
+export IMX_MCP_DISPLAY_KIND=desktop  # use xvfb only for a virtual display
+uv run --no-sync bash tests/hardware/preview_startup.sh
 ```
 
-Require a passing test in each attempt. Check `prepare.log` for model
-verification, lookup, build and deserialization times and a change from
-`cache_hit=False` to `True`. Check `server.log` for cached deserialization,
-camera open and no build. Compare `prepare.json` (setup duration and exit code,
-null on timeout), `initialize.json` (SDK startup including process launch),
-and `startup.json` (first fresh tool response after initialize and total from
-setup start). All durations use monotonic nanoseconds. Record environment,
-commands, expected and actual outcomes and sanitized logs for each attempt.
-Exclude credentials, private paths, models, engines and recordings.
+The [script](../../tests/hardware/preview_startup.sh) prints a private
+`startup.*` root under `IMX_MCP_EVIDENCE_DIR`. It runs HLS, interactive
+Firefox and headless Firefox serially. Each mode gets a fresh cache and two
+separate directories, `cold/` and `warm/`. A failed attempt remains failed
+even if the replay passes. A missing cache or a rebuild cannot qualify as a
+warm hit. The script continues after pytest failures and returns nonzero for
+any failed or skipped row. Use a new root on retry.
+
+For each row, check the following evidence.
+
+- Require `test.exit` zero, one passing case in `test.xml`, a clean EOF
+  (`closed` in the demo directory), and `reopened` after a new capture
+  delivers an NVMM frame. Preserve `command.txt` and `test.log` on failure.
+- Under `demo/` or `browser-<mode>/`, compare `environment.json` across
+  all six rows. Require the same SHA, model and profile, resolved x264 in
+  the observations or decode report, and matching browser and driver versions
+  across Firefox rows. In each pair require `cache.json` to show a miss
+  followed by a hit with identical engine SHA-256. Inspect `prepare.log`
+  for verification, lookup, build and deserialization. Check `server.log`
+  for cached deserialization, camera open and no build.
+- Compare `prepare.json` (setup duration and exit code, null on timeout),
+  `initialize.json` (SDK startup including process launch), `startup.json`
+  (first fresh tool response), and `first-decode.json` for HLS or
+  `observations.jsonl` for Firefox. The first observed decode is timed from
+  both setup start and client join in monotonic nanoseconds. It includes
+  FFmpeg completion or browser polling delay.
+- Require FFmpeg decode on both sides of the HLS calls. Inspect
+  `observations.json` for new media, fresh and stale results and the expected
+  GPU snapshot denial. Apply the browser checks below to both Firefox pairs.
+
+Record expected and actual results separately for each attempt. Until the
+operator FP16 profile passes parity, treat transport results as diagnostic.
+Sanitize logs, commands and JUnit before export. Keep the entire cache
+directory, private paths, credentials and model on the device. Do not record
+video or create GIFs.
 
 ## Run the tests
 
@@ -262,8 +266,12 @@ builder policy or authorizes a release precision switch.
 On Jetson, complete the device setup above. In a terminal in the graphical
 desktop session, start a Firefox-compatible geckodriver with
 `geckodriver --host 127.0.0.1 --port 4444`. Keep it running for both trials.
-Use the same installed Firefox, model, encoder and display configuration.
-In the configured test shell, run each command and retain both exit statuses.
+Keep the driver running through both Firefox pairs. Record the Firefox binary
+digest and driver version. For the human check use a real desktop, move a
+chart in front of the sensor during the interactive trials and note visible
+motion and continuity. Xvfb evidence is automated only. Label it separately
+and leave the human check open. For individual diagnostic runs outside the
+[startup matrix](#check-cold-and-warm-startup-on-jetson), use these commands.
 
 ```bash
 browser_test=tests/hardware/test_mcp_inference_jetson.py::test_shared_demo_browser_playback
@@ -276,7 +284,10 @@ The test opens the shipped page after encoding starts. Each mode writes
 first positive decoder sample and two samples in the same session with rising
 decoded frames, positive dimensions and advancing video time around successful
 `camera_status` and fresh `inference_latest` calls. Navigation away must release
-the peer within five seconds. The `closed` marker records normal return after
+the peer within five seconds. A flat element frame counter is acceptable
+when RTC decode and the video clock both advance. Missing RTC metrics leave
+playback unverified. Locate the first stalled stage using signaling, ICE,
+sender RTP, inbound packets, decoder counters and playback time. The `closed` marker records normal return after
 MCP EOF. Check the accompanying server log for one camera start and shutdown.
 
 For an interactive trial on the deployment network, open the deployed preview

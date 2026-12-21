@@ -187,7 +187,9 @@ compare against that baseline.
   verifies the GPU JPEG behavior. Confirm one Argus start and shutdown in
   consumer-before-capture order on EOF. A successful GPU MCP JPEG requires
   verified acquisition timing for that exact JPEG under drops and recovery.
-  Archive the interactive and headless [browser playback trials](mcp/jetson-inference-validation.md#browser-playback-during-inference) separately.
+  Archive all six [cold and warm trials](mcp/jetson-inference-validation.md#check-cold-and-warm-startup-on-jetson)
+  for HLS and both Firefox modes. Require sensor reuse after each trial and a
+  separate human moving-chart observation on a real desktop. Keep Xvfb labeled.
   [Embedded example procedure](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
   [Snapshot timing gate](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
 - Run operator-model TensorRT/ONNX Runtime parity, the matched physical

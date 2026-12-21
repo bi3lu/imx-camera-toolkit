@@ -277,15 +277,32 @@ def test_soak_growth_uses_elapsed_time_and_even_sample_medians() -> None:
 
 
 @pytest.mark.integration
-def test_browser_playback_requires_decoder_and_element_progress() -> None:
+def test_browser_playback_requires_rtc_and_clock_progress() -> None:
     """Reject packet-only, cross-session and stalled video observations."""
     from tests.hardware.browser_playback import playback_advanced
 
     rtc = {"generation": 1, "framesDecoded": 8, "packetsReceived": 100}
-    first = {"rtc": rtc, "width": 1280, "height": 720, "time": 1.0, "paused": False}
+    first = {
+        "elementFrames": 0,
+        "rtc": rtc,
+        "width": 1280,
+        "height": 720,
+        "time": 1.0,
+        "paused": False,
+    }
     later = first | {"rtc": rtc | {"framesDecoded": 12}, "time": 1.5}
     assert playback_advanced(first, later)
+    missing_metrics: list[dict[str, object]] = [
+        {},
+        {"rtc": {}},
+        {"rtc": {"generation": 1}},
+        {"rtc": {"framesDecoded": 12}},
+    ]
+    for absent in missing_metrics:
+        assert not playback_advanced(absent, later)
+        assert not playback_advanced(first, absent)
     for stalled in (
+        later | {"rtc": rtc, "elementFrames": 10},
         later | {"rtc": None},
         later | {"rtc": rtc | {"packetsReceived": 200}},
         later | {"rtc": rtc | {"framesDecoded": None}},
@@ -329,3 +346,82 @@ def test_setup_precedes_client_and_keeps_failed_attempts(
         assert report["setup_ns"] > 0
         assert report["exit_code"] == {"blocked": None, "invalid": 7, "ready": 0}[mode]
         assert not (target / "closed").exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("replay", ["hit", "rebuild", "changed"])
+def test_preview_cache_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: str
+) -> None:
+    """Reject rebuilt engines and mismatched warm identities even on setup success."""
+    cache = tmp_path / "mcp-jetson-engine-cache"
+    engine = cache / "test.engine"
+    model = tmp_path / "test.onnx"
+    args = [str(model), "--transport", "webrtc"]
+    monkeypatch.setattr(
+        benchmark,
+        "describe_environment",
+        lambda _: {
+            "model_sha256": "fixture",
+            "git": {"stdout": "revision"},
+            "precision": "fp16",
+        },
+    )
+
+    def prepare(target: Path, args: list[str]) -> int:
+        """Simulate a validated setup or a silent rebuild."""
+        hit = engine.exists() and replay != "rebuild"
+        cache.mkdir(exist_ok=True)
+        engine.write_bytes(b"changed" if hit and replay == "changed" else b"initial")
+        (target / "prepare.log").write_text(f"prepared cache_hit={hit}\n")
+        return monotonic_ns()
+
+    monkeypatch.setattr(benchmark, "prepare_demo", prepare)
+    for attempt in ("cold", "warm"):
+        monkeypatch.setenv("IMX_MCP_STARTUP_ATTEMPT", attempt)
+        target = tmp_path / attempt / "browser-headless"
+        target.mkdir(parents=True)
+        if attempt == "warm" and replay != "hit":
+            with pytest.raises(AssertionError):
+                benchmark.prepare_preview(target, model, cache, args)
+        else:
+            benchmark.prepare_preview(target, model, cache, args)
+        assert (
+            json.loads((target / "environment.json").read_text())["preview_transport"]
+            == "webrtc"
+        )
+        assert json.loads((target / "cache.json").read_text())["cache_hit"] == (
+            attempt == "warm" and replay != "rebuild"
+        )
+
+
+@pytest.mark.integration
+def test_preview_matrix_retains_failed_cold_attempt(tmp_path: Path) -> None:
+    """Exercise six independent pytest launches without a camera or a driver."""
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$IMX_MCP_BROWSER_MODE/$IMX_MCP_STARTUP_ATTEMPT" = hls/cold ]; then exit 7; fi\n'
+        'touch "$IMX_MCP_EVIDENCE_DIR/reopened"\n'
+    )
+    python.chmod(0o700)
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "tests/hardware/preview_startup.sh"],
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "IMX_MCP_INFERENCE_HARDWARE": "1",
+            "IMX_MCP_DISPLAY_KIND": "xvfb",
+            "IMX_MCP_EVIDENCE_DIR": str(tmp_path),
+        },
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    (root,) = tmp_path.glob("startup.*")
+    for mode in ("hls", "interactive", "headless"):
+        for attempt in ("cold", "warm"):
+            directory = root / mode / attempt
+            expected = 7 if (mode, attempt) == ("hls", "cold") else 0
+            assert int((directory / "test.exit").read_text()) == expected
+            test = "with_active_hls" if mode == "hls" else "browser_playback"
+            assert f"test_shared_demo_{test}" in (directory / "command.txt").read_text()
