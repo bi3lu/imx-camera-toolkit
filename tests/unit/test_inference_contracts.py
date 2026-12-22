@@ -312,6 +312,7 @@ def test_native_source_uses_egl_cuda_without_host_input_upload() -> None:
     source_path = Path(__file__).parents[2] / "native" / "src" / "cuda_interop.cu"
     source = source_path.read_text("utf-8")
 
+    source += source_path.with_name("nvmm_surface.hpp").read_text("utf-8")
     assert "pyg_boxed_get" in source
     assert "NvBufSurfaceMapEglImage" in source
     assert "cuGraphicsEGLRegisterImage" in source
