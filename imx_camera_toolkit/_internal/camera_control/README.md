@@ -88,7 +88,20 @@ finally:
 
 For JetPack 6 systems affected by the `nvarguscamerasrc` dynamic-range issue,
 the camera package applies live exposure and gain through the V4L2 sensor
-interface. Other supported properties continue through the Argus source.
+interface. The controller converts microseconds to equal nanosecond endpoints
+for Argus. The live handler recovers whole microseconds for V4L2. The generated
+unity ISP range and unlocked AE describe pipeline construction. A live manual
+write sends only exposure and analog gain to the sensor. Other supported
+properties continue through the Argus source.
+
+For IMX219, verify the Argus sensor ID maps to the same numbered video device.
+The toolkit reads the Tegra video name and the associated I²C device tree in
+sysfs. It scales linear gain by each mode's `gain_factor` and rounds to the
+nearest declared step from `min_gain_val`. A factor of 16 encodes unity as 16.
+Missing IMX219 metadata, decibel mode, invalid bounds or disagreement among
+mode codes prevent the paired write. Other sensors retain their existing
+tenths-of-a-decibel conversion. See NVIDIA's [sensor driver guide](https://docs.nvidia.com/jetson/archives/r36.4.3/DeveloperGuide/SD/CameraDevelopment/SensorSoftwareDriverProgramming.html)
+and the [physical checks](../../../docs/RELEASE_CHECKLIST.md#verify-effective-live-controls).
 
 For live-only integrations, pass `allow_restart=False` to the CPU or GPU
 camera handler. A missing live backend then rejects the change under the
