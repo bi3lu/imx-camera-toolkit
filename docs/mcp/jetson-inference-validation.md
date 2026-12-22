@@ -149,14 +149,37 @@ run_gpu_trial() {
 }
 
 export IMX_MCP_WINDOW_SECONDS=30 IMX_MCP_REPEATS=3 IMX_MCP_SOAK_SECONDS=3600
-run_gpu_trial preflight test_gpu_overload_preflight &&
-  run_gpu_trial matched test_matched_mcp_performance &&
-  run_gpu_trial soak test_mcp_inference_soak
+run_gpu_trial preflight test_gpu_overload_preflight
 ```
 
-Review skips and nonzero exit statuses from each group. Reserve at least 75
-minutes plus time for CUDA interop, TensorRT engine preparation, Argus
-startup, and the browser check. Each evidence subdirectory is created once.
+Run each step separately on the Jetson with the hardened native module,
+a free sensor, stable cooling and a passing stock HLS run. Before proceeding,
+require exit 0, exactly one passing JUnit case, complete logs and a passing
+summary with empty failures. A skipped case can still return exit 0. Check
+the model digest and precision against parity and record the engine SHA-256
+from the preflight. Compare it with every subsequent inference window.
+
+```bash
+run_gpu_trial matched test_matched_mcp_performance
+```
+
+At the defaults require 41 passing rows in `matched/summary.json` covering
+four component baselines, 24 individual arms, 12 comparisons and the final
+`gpu-overload` trial. Check the duration flag in `matched/environment.json`.
+Allow 100 ms of sampling jitter at window start and one sampling interval
+for the resource span. The first failed budget stops the matrix. Repeat both arms of a failed pair.
+
+```bash
+run_gpu_trial soak test_mcp_inference_soak
+```
+
+Check `soak/summary.json` for the duration flag, memory and descriptor
+growth, and a passing ten-second restart with a different PID and identical
+engine digest. The summary remains pending with `passed=false` until the
+restart succeeds. Repeat an interrupted soak from zero.
+
+Reserve at least 75 minutes plus time for CUDA interop, TensorRT engine
+preparation, Argus startup, and the browser check. Each evidence subdirectory is created once.
 Use a new evidence root for a retry and preserve the first attempt.
 
 The 15-second preflight uses the combined GPU profile and the same overload
@@ -168,8 +191,13 @@ Each HLS window retains the first and last nonempty polls in memory. After
 the server exits, FFmpeg must decode one frame from each of two distinct
 polls. This keeps decoder work outside the timed interval. Check
 `transport.json` for both results and inspect any decoder logs. The
-line-buffered `resources.jsonl` preserves completed samples if the trial
-aborts. Only a complete `window.json` and a passing summary count toward
+client checks each playlist and segment against Content-Length and records
+playlist bytes, segment bytes, polls and nonempty media polls separately.
+Check server logs for transfer errors. The line-buffered `resources.jsonl`
+must match the window samples. A caught interruption writes `abort.json`
+with the exception type, elapsed time since setup began and last complete
+sample if available. Use the private trial log for the detailed traceback.
+Only a complete `window.json` and a passing summary count toward
 acceptance. Check the duration flags separately.
 
 ## Qualify FP16 on Jetson
@@ -348,8 +376,9 @@ second. The combined profile adds two `inference_status` and five
 `inference_latest` per second. Snapshot age is capped at 2,000 ms with 500 ms
 of wait, and inference result age is capped at 2,000 ms. The overload trial
 offers up to 60 calls per second in batches of four cached result requests.
-The client skips expired slots and records actual offered load. Neither raw
-camera frames, JPEGs, HLS segments, nor tensor values are archived.
+The client skips expired slots. Each tool rate uses completed calls divided
+by measured window seconds. After overload the camera must report `ready`.
+The archive excludes raw frames, JPEGs, HLS segments and tensor values.
 
 ## Compare the evidence
 
