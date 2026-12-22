@@ -196,10 +196,11 @@ compare against that baseline.
   separate human moving-chart observation on a real desktop. Keep Xvfb labeled.
   [Embedded example procedure](MCP_GUIDE.md#serve-tensorrt-and-production-preview-from-one-jetson-camera) ·
   [Snapshot timing gate](adr/ADR-mcp-bounded-jpeg-snapshots.md#verification)
-- Run operator-model TensorRT/ONNX Runtime parity, the matched physical
-  CPU/GPU MCP trials, bounded overload, and the 1–2 hour soak. Archive raw
-  measurements and pair deltas, and review every failed gate before claiming
-  performance for a profile.
+- After operator-model parity and stock HLS pass, review the 15-second
+  overload preflight, the default 41-row CPU/GPU matrix and the 1–2 hour
+  soak with a fresh ten-second restart in order. Require one passing JUnit
+  case and exit 0 per step. Archive raw windows, journals, transport counts,
+  engine digests and pair deltas. Exclude media, models and engine caches.
   [Jetson MCP inference validation](mcp/jetson-inference-validation.md)
 - Before enabling the remote profile, record the security review and passing
   evidence for issuer and audience validation, scope enforcement, trusted
