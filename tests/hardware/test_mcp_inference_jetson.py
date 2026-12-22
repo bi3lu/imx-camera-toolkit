@@ -200,6 +200,19 @@ class HLSReader:
         self.segments = 0
         self.bytes = 0
         self.missing = 0
+        self.playlist_bytes = 0
+        self.polls = 0
+        self.media_polls = 0
+
+    @staticmethod
+    def checked_body(response: httpx.Response) -> bytes:
+        """Require one complete uncompressed asset with its declared byte count."""
+        body = response.raise_for_status().content
+        assert response.status_code == 200 and body
+        assert response.headers.get("content-length") == str(
+            len(body)
+        ), "HLS length mismatch"
+        return body
 
     async def open(self) -> None:
         """Create one HLS session."""
@@ -217,9 +230,13 @@ class HLSReader:
     async def poll(self) -> bytes:
         """Fetch new segments in playlist order and return the latest in memory."""
         playlist = self.base + self.session["playlist_url"]
+        self.polls += 1
         response = await self.http.get(playlist)
         if response.status_code == 404:
+            if self.seen:
+                self.missing += 1
             return b""
+        self.playlist_bytes += len(self.checked_body(response))
         segments = [
             line.strip()
             for line in response.raise_for_status().text.splitlines()
@@ -234,10 +251,12 @@ class HLSReader:
                 if segment.status_code == 404:
                     self.missing += 1
                     continue
-                latest = segment.raise_for_status().content
+                latest = self.checked_body(segment)
                 assert latest and latest[0] == 0x47
                 self.segments += 1
                 self.bytes += len(latest)
+        if latest:
+            self.media_polls += 1
         return latest
 
     async def wait_media(self) -> bytes:
@@ -366,11 +385,51 @@ async def run_trial(
     overload: bool = False,
 ) -> dict[str, Any]:
     """Run one complete trial and flush its evidence before judging thresholds."""
+    directory.mkdir()
+    started = monotonic_ns()
+    journal = directory / "resources.jsonl"
+    try:
+        report = await _measure_trial(
+            directory, trial, model, cache, seconds, overload=overload
+        )
+        assert report["resources"]
+        assert [
+            json.loads(line) for line in journal.read_text().splitlines()
+        ] == report["resources"]
+        return report
+    except BaseException as error:
+        last = None
+        if journal.exists():
+            for line in journal.read_text().splitlines():
+                try:
+                    last = json.loads(line)
+                except json.JSONDecodeError:
+                    break
+        write_json(
+            directory / "abort.json",
+            {
+                "error_type": type(error).__name__,
+                "elapsed_seconds": (monotonic_ns() - started) / 1e9,
+                "last_sample": last,
+            },
+        )
+        raise
+
+
+async def _measure_trial(
+    directory: Path,
+    trial: Trial,
+    model: Path,
+    cache: Path,
+    seconds: int,
+    *,
+    overload: bool,
+) -> dict[str, Any]:
+    """Collect one isolated process window and its transport diagnostics."""
     ffmpeg = None
     if trial.preview:
         ffmpeg = shutil.which("ffmpeg")
         assert ffmpeg, "install ffmpeg to verify actual HLS decoding"
-    directory.mkdir()
     write_json(directory / "trial.json", {**asdict(trial)})
     command = [*_APP_COMMAND, str(directory), str(model), str(cache)]
     calls: dict[str, list[tuple[float, str]]] = {}
@@ -424,7 +483,9 @@ async def run_trial(
                 await reader.open()
                 stack.push_async_callback(reader.close)
                 await reader.wait_media()
-                reader.segments = reader.bytes = reader.missing = 0
+                assert not reader.missing, "missing HLS segment during warmup"
+                reader.segments = reader.bytes = reader.playlist_bytes = 0
+                reader.polls = reader.media_polls = 0
 
             start = monotonic_ns() + 500_000_000
             stop = start + seconds * 1_000_000_000
@@ -478,7 +539,9 @@ async def run_trial(
             if overload:
                 assert client is not None
                 await asyncio.sleep(0.4)
-                after_overload = tool_outcome(await client.call_tool("camera_status"))
+                probe: dict[str, list[tuple[float, str]]] = {}
+                await timed_call(client, "camera_status", probe)
+                after_overload = probe["camera_status"][0][1]
 
         if ffmpeg is not None:
             for label, payload in (("first", first_media), ("last", last_media)):
@@ -494,6 +557,9 @@ async def run_trial(
                 None
                 if reader is None
                 else {
+                    "polls": reader.polls,
+                    "media_polls": reader.media_polls,
+                    "playlist_bytes": reader.playlist_bytes,
                     "segments": reader.segments,
                     "bytes": reader.bytes,
                     "missing": reader.missing,
@@ -509,6 +575,8 @@ async def run_trial(
     assert closed, f"{directory}: application did not exit cleanly"
     report: dict[str, Any] = {
         "ready_ms": ready_ms,
+        "pid": ready["pid"],
+        "engine_sha256": ready["engine_sha256"],
         **window,
         **transport,
         "profile": asdict(trial),
@@ -540,6 +608,12 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
             )
     output: dict[str, Any] = {
         "elapsed_seconds": elapsed,
+        "pid": report["pid"],
+        "engine_sha256": report["engine_sha256"],
+        "resource_span_seconds": (
+            report["resources"][-1]["at_ns"] - report["resources"][0]["at_ns"]
+        )
+        / 1e9,
         "post_overload_status": report["post_overload_status"],
         "capture_fps": captured / elapsed,
         "jpeg_fps": (last["jpeg_frames"] - first["jpeg_frames"]) / elapsed,
@@ -559,6 +633,7 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
         "tools": {
             tool: {
                 "count": len(samples),
+                "calls_per_second": len(samples) / elapsed,
                 "p50_ms": sorted(t for t, _ in samples)[(len(samples) - 1) // 2],
                 "p95_ms": p95([t for t, _ in samples]),
                 "outcomes": dict(Counter(outcome for _, outcome in samples)),
@@ -607,6 +682,8 @@ def check_trial(
 ) -> list[str]:
     """Classify each absolute gate and retain every failing metric name."""
     checks = {
+        "window_duration": metrics["elapsed_seconds"] >= seconds - 0.1,
+        "resource_span": metrics["resource_span_seconds"] >= seconds - 1,
         "capture_fps": metrics["capture_fps"] >= _LIMITS["minimum_capture_fps"],
         "capture_health": metrics["capture_state"] == "running"
         and metrics["recoveries"] == 0,
@@ -618,10 +695,16 @@ def check_trial(
         delivery = metrics["preview_delivery"]
         checks["encode_fps"] = metrics["encode_fps"] >= _LIMITS["minimum_encode_fps"]
         checks["encoder_resolved"] = bool(metrics["encoder"])
-        checks["active_hls"] = delivery["segments"] >= max(1, seconds // 2)
-        checks["hls_decode"] = delivery["decoded"] == {"first": True, "last": True}
+        checks["active_hls"] = delivery["segments"] >= ceil(seconds / 2)
+        checks["hls_decode"] = delivery["media_polls"] >= 2 and delivery["decoded"] == {
+            "first": True,
+            "last": True,
+        }
         checks["hls_asset_errors"] = delivery["missing"] == 0
     if trial.inference:
+        checks["warm_cache"] = metrics["cache_hit"] is True and bool(
+            metrics["engine_sha256"]
+        )
         checks["inference_health"] = (
             metrics["inference_fps"] > 0 and metrics["inference_failures"] == 0
         )
@@ -638,7 +721,7 @@ def check_trial(
         data = metrics["tools"].get("inference_latest", {})
         outcomes = data.get("outcomes", {})
         checks["post_overload_status"] = metrics["post_overload_status"] == "ok"
-        checks["overload_offered_load"] = data.get("count", 0) >= seconds * 45
+        checks["overload_offered_load"] = data.get("calls_per_second", 0) >= 45
         checks["overload_admission"] = (
             outcomes.get("rate_limited", 0) > 0
             and outcomes.get("ok", 0) > 0
@@ -657,8 +740,8 @@ def check_trial(
                 if tool == "camera_snapshot" and trial.backend == "gpu"
                 else "ok"
             )
-            checks[tool + "_offered_load"] = data.get("count", 0) >= ceil(
-                seconds * rate * 0.9
+            checks[tool + "_offered_load"] = (
+                data.get("calls_per_second", 0) >= rate * 0.9
             )
             checks[tool + "_outcome"] = set(data.get("outcomes", {})) == {expected}
             checks[tool + "_p95"] = (
@@ -722,6 +805,7 @@ def compare(
     if "encoder" in old:
         checks["same_encoder"] = old["encoder"] == new["encoder"]
     if "cache_hit" in old:
+        checks["same_engine"] = old["engine_sha256"] == new["engine_sha256"]
         checks["warm_cache_in_both_trials"] = (
             old["cache_hit"] is new["cache_hit"] is True
         )
@@ -831,7 +915,12 @@ def test_gpu_overload_preflight(jetson: tuple[Path, Path, Path]) -> None:
     issues = check_trial(metrics, trial, seconds, overload=True)
     write_json(
         target / "summary.json",
-        {"metrics": metrics, "failures": issues, "passed": not issues},
+        {
+            "metrics": metrics,
+            "failures": issues,
+            "passed": not issues,
+            "release_duration_met": False,
+        },
     )
     assert not issues, "\n".join(issues)
 
@@ -855,7 +944,6 @@ def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
         },
     )
     rows: dict[str, object] = {}
-    failures: list[str] = []
 
     async def measure_one(
         name: str, trial: Trial, *, overload: bool = False
@@ -866,9 +954,9 @@ def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
         )
         metrics = summary(result)
         issues = check_trial(metrics, trial, seconds, overload=overload)
-        failures.extend(f"{name}: {issue}" for issue in issues)
         rows[name] = {"metrics": metrics, "failures": issues, "passed": not issues}
         write_json(target / "summary.json", rows)
+        assert not issues, f"{name}: {issues}"
         return result
 
     async def scenario() -> None:
@@ -897,18 +985,18 @@ def test_matched_mcp_performance(jetson: tuple[Path, Path, Path]) -> None:
                         f"{pair}-{label}", replace(trial, mcp=loaded)
                     )
                 deltas, issues = compare(results[False], results[True])
-                failures.extend(f"{pair}: {issue}" for issue in issues)
                 rows[pair] = {
                     "deltas": deltas,
                     "failures": issues,
                     "passed": not issues,
                 }
                 write_json(target / "summary.json", rows)
+                assert not issues, f"{pair}: {issues}"
 
         await measure_one("gpu-overload", replace(combined, mcp=True), overload=True)
 
     asyncio.run(scenario())
-    assert not failures, "\n".join(failures)
+    assert len(rows) == 5 + 12 * repeats
 
 
 def soak_growth(samples: list[dict[str, Any]]) -> tuple[float, int]:
@@ -943,34 +1031,35 @@ def test_mcp_inference_soak(jetson: tuple[Path, Path, Path]) -> None:
     assert 600 <= seconds <= 7200
     trial = Trial("gpu", jpeg=True, inference=True, preview=True, mcp=True)
 
-    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
-        """Reconnect from a new process after the soak owner releases Argus."""
-        sustained = await run_trial(target / "loaded", trial, model, cache, seconds)
-        restarted = await run_trial(target / "restart", trial, model, cache, 10)
-        return sustained, restarted
-
-    report, restarted = asyncio.run(scenario())
+    report = asyncio.run(run_trial(target / "loaded", trial, model, cache, seconds))
     metrics = summary(report)
     issues = check_trial(metrics, trial, seconds)
-    restart = summary(restarted)
-    issues.extend(f"restart: {issue}" for issue in check_trial(restart, trial, 10))
     rss_growth, fd_growth = soak_growth(report["resources"])
     if rss_growth > _LIMITS["soak_rss_growth_kib"]:
         issues.append("rss_growth")
     if fd_growth > _LIMITS["soak_fd_growth"]:
         issues.append("fd_growth")
-    write_json(
-        target / "summary.json",
-        {
-            "metrics": metrics,
-            "failures": issues,
-            "passed": not issues,
-            "rss_growth_kib": rss_growth,
-            "fd_growth": fd_growth,
-            "release_duration_met": seconds >= 3600,
-            "restart_metrics": restart,
-        },
+    result = {
+        "metrics": metrics,
+        "failures": issues,
+        "passed": False,
+        "rss_growth_kib": rss_growth,
+        "fd_growth": fd_growth,
+        "release_duration_met": seconds >= 3600,
+        "restart_metrics": None,
+    }
+    write_json(target / "summary.json", result)
+    assert not issues, "\n".join(issues)
+    restart = summary(
+        asyncio.run(run_trial(target / "restart", trial, model, cache, 10))
     )
+    issues.extend(f"restart: {issue}" for issue in check_trial(restart, trial, 10))
+    if restart["pid"] == metrics["pid"]:
+        issues.append("restart: same_process")
+    if restart["engine_sha256"] != metrics["engine_sha256"]:
+        issues.append("restart: engine_changed")
+    result.update(restart_metrics=restart, passed=not issues)
+    write_json(target / "summary.json", result)
     assert not issues, "\n".join(issues)
 
 

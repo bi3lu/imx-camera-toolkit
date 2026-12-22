@@ -13,6 +13,7 @@ from time import monotonic_ns
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from imx_camera_toolkit.camera import (
@@ -113,6 +114,7 @@ def _synthetic_process(directory: Path, model: Path, cache: Path) -> None:
         """Return a descriptor from the prepared frame without touching pixels."""
 
         cache_hit = True
+        engine_cache_path = Path(__file__)
 
         def prepare(self, spec: FrameSpec) -> None:
             """Confirm every synthetic frame follows the prepared layout."""
@@ -225,6 +227,12 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         deltas, issues = benchmark.compare(initial, loaded)
         assert deltas["rss_peak_delta_kib"] == 0
         assert "warm_cache_in_both_trials" not in issues
+        assert metrics["engine_sha256"] == app.model_digest(Path(__file__))
+        assert metrics["preview_delivery"]["media_polls"] >= 2
+        assert metrics["preview_delivery"]["playlist_bytes"] > 0
+        assert metrics["tools"]["inference_latest"]["calls_per_second"] > 0
+        _, issues = benchmark.compare(initial, {**loaded, "engine_sha256": "changed"})
+        assert "same_engine" in issues
 
         lower_fps = {**loaded, "stop": {**loaded["stop"]}}
         lower_fps["stop"]["camera"] = {
@@ -243,6 +251,23 @@ def test_benchmark_records_matched_windows_and_live_mcp(
         assert overload["post_overload_status"] == "ok"
 
         overload_metrics = benchmark.summary(overload)
+        overload_metrics["tools"]["inference_latest"]["calls_per_second"] = 44.9
+        overload_metrics["preview_delivery"].update(media_polls=1, segments=7)
+        overload_metrics.update(
+            cache_hit=False, elapsed_seconds=14, resource_span_seconds=12
+        )
+        issues = benchmark.check_trial(
+            overload_metrics, loaded_trial, 15, overload=True
+        )
+        assert {
+            "overload_offered_load",
+            "active_hls",
+            "hls_decode",
+            "warm_cache",
+            "window_duration",
+            "resource_span",
+        } <= set(issues)
+        overload_metrics["preview_delivery"]["media_polls"] = 2
         overload_metrics["preview_delivery"]["decoded"]["last"] = False
         overload_metrics["post_overload_status"] = "rate_limited"
         issues = benchmark.check_trial(overload_metrics, loaded_trial, 2, overload=True)
@@ -425,3 +450,135 @@ def test_preview_matrix_retains_failed_cold_attempt(tmp_path: Path) -> None:
             assert int((directory / "test.exit").read_text()) == expected
             test = "with_active_hls" if mode == "hls" else "browser_playback"
             assert f"test_shared_demo_{test}" in (directory / "command.txt").read_text()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("declared", ["187", "189"])
+def test_hls_rejects_mismatched_asset_lengths(declared: str) -> None:
+    """Reject truncated and overlong assets even when the transport accepts them."""
+    response = httpx.Response(
+        200,
+        request=httpx.Request("GET", "http://127.0.0.1/segment00001.ts"),
+        headers={"Content-Length": declared},
+        content=b"G" * 188,
+    )
+    with pytest.raises(AssertionError, match="HLS length mismatch"):
+        benchmark.HLSReader.checked_body(response)
+
+
+@pytest.mark.integration
+def test_aborted_trial_retains_last_complete_resource_sample(tmp_path: Path) -> None:
+    """Preserve the journal and report progress without copying private errors."""
+    target = tmp_path / "loaded"
+    journal = target / "resources.jsonl"
+    content = '{"at_ns": 10, "rss_kib": 100}\n{"at_ns":'
+
+    async def abort(*args: object, **kwargs: object) -> None:
+        """Simulate a child stopping during its second resource write."""
+        journal.write_text(content)
+        raise TimeoutError("private path")
+
+    with patch.object(benchmark, "_measure_trial", abort), pytest.raises(TimeoutError):
+        asyncio.run(
+            benchmark.run_trial(target, app.Trial("gpu"), tmp_path, tmp_path, 15)
+        )
+    record = json.loads((target / "abort.json").read_text())
+    assert record["last_sample"] == {"at_ns": 10, "rss_kib": 100}
+    assert record["elapsed_seconds"] >= 0 and record["error_type"] == "TimeoutError"
+    assert "private path" not in str(record)
+    assert journal.read_text() == content
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["", "arm", "pair"])
+def test_matrix_records_each_decision_before_advancing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Exercise all 41 release rows and stop immediately on a failed arm or pair."""
+    monkeypatch.setenv("IMX_MCP_WINDOW_SECONDS", "30")
+    monkeypatch.setenv("IMX_MCP_REPEATS", "3")
+    with (
+        patch.object(benchmark, "describe_environment", return_value={}),
+        patch.object(benchmark, "run_trial", return_value={}) as run,
+        patch.object(benchmark, "summary", return_value={}),
+        patch.object(
+            benchmark,
+            "check_trial",
+            return_value=["capture_fps"] if failure == "arm" else [],
+        ),
+        patch.object(
+            benchmark,
+            "compare",
+            return_value=({}, ["rss_delta"] if failure == "pair" else []),
+        ),
+    ):
+        fixture = (tmp_path, tmp_path, tmp_path)
+        if failure:
+            with pytest.raises(AssertionError, match="capture_fps|rss_delta"):
+                benchmark.test_matched_mcp_performance(fixture)
+        else:
+            benchmark.test_matched_mcp_performance(fixture)
+    rows = json.loads((tmp_path / "matched/summary.json").read_text())
+    names = [call.args[0].name for call in run.await_args_list]
+    if failure:
+        assert len(names) == (1 if failure == "arm" else 6)
+        assert sum(not row["passed"] for row in rows.values()) == 1
+        assert "gpu-overload" not in rows
+        return
+    assert len(rows) == 41 and all(row["passed"] for row in rows.values())
+    assert sum("deltas" in row for row in rows.values()) == 12
+    assert names[:4] == ["cpu-capture", "gpu-capture", "gpu-inference", "gpu-preview"]
+    assert names[-1] == "gpu-overload" and run.await_args_list[-1].kwargs["overload"]
+    for index in range(4, 28, 6):
+        assert [name.split("-")[-1] for name in names[index : index + 6]] == [
+            "baseline",
+            "loaded",
+            "loaded",
+            "baseline",
+            "baseline",
+            "loaded",
+        ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("retry", ["fresh", "same_process", "engine_changed", "abort"])
+def test_soak_requires_fresh_restart_with_same_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: str
+) -> None:
+    """Keep the one-hour result pending until the independent restart passes."""
+    monkeypatch.setenv("IMX_MCP_SOAK_SECONDS", "3600")
+    samples = [
+        {"at_ns": t, "rss_kib": 100, "fd_count": 5} for t in (0, 3600_000_000_000)
+    ]
+    first = {"pid": 1, "engine_sha256": "original"}
+    second = {
+        "pid": 1 if retry == "same_process" else 2,
+        "engine_sha256": "different" if retry == "engine_changed" else "original",
+    }
+    with (
+        patch.object(benchmark, "describe_environment", return_value={}),
+        patch.object(
+            benchmark,
+            "run_trial",
+            side_effect=[
+                {"resources": samples},
+                TimeoutError() if retry == "abort" else {},
+            ],
+        ) as run,
+        patch.object(benchmark, "summary", side_effect=[first, second]),
+        patch.object(benchmark, "check_trial", return_value=[]),
+    ):
+        fixture = (tmp_path, tmp_path, tmp_path)
+        if retry == "fresh":
+            benchmark.test_mcp_inference_soak(fixture)
+        else:
+            with pytest.raises(TimeoutError if retry == "abort" else AssertionError):
+                benchmark.test_mcp_inference_soak(fixture)
+    assert [call.args[4] for call in run.await_args_list] == [3600, 10]
+    result = json.loads((tmp_path / "soak/summary.json").read_text())
+    assert result["metrics"] == first and result["release_duration_met"]
+    assert result["passed"] == (retry == "fresh")
+    if retry == "abort":
+        assert result["restart_metrics"] is None
+    elif retry != "fresh":
+        assert result["failures"] == [f"restart: {retry}"]

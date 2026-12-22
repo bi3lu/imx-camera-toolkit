@@ -71,7 +71,7 @@ class Trial:
 
 
 def model_digest(model: Path) -> str:
-    """Hash the operator model without retaining the file contents."""
+    """Hash a model or engine without retaining the file contents."""
     digest = hashlib.sha256()
     with model.open("rb") as contents:
         for chunk in iter(lambda: contents.read(1 << 20), b""):
@@ -383,9 +383,11 @@ async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
         """Publish readiness only after the selected components are running."""
         async with AsyncExitStack() as stack:
             stack.callback(camera.stop)
+            engine_sha256 = None
             if runner is not None and inference is not None:
                 stack.callback(inference.stop)
                 runner.prepare(spec)
+                engine_sha256 = model_digest(runner.runner.engine_cache_path)
             camera.start()
             if inference is not None:
                 inference.start()
@@ -425,7 +427,15 @@ async def run(directory: Path, trial: Trial, model: Path, cache: Path) -> None:
             async with create_task_group() as tasks:
                 tasks.start_soon(measure, directory, camera, inference, runner, preview)
                 temporary = directory / "ready.tmp"
-                temporary.write_text(json.dumps({"port": port}))
+                temporary.write_text(
+                    json.dumps(
+                        {
+                            "port": port,
+                            "pid": os.getpid(),
+                            "engine_sha256": engine_sha256,
+                        }
+                    )
+                )
                 temporary.replace(directory / "ready.json")
                 try:
                     yield
