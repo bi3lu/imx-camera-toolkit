@@ -79,6 +79,10 @@ JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
   Action remains pinned to a full commit SHA.
 - Build native CUDA interop with hardening enabled and verify `GNU_RELRO`,
   `BIND_NOW`, and a non-executable stack; run the [Jetson native teardown diagnostics](../imx_camera_toolkit/_internal/inference/README.md#jetson-native-teardown-diagnostics) and archive the complete process results.
+  Require seven clean exits within 180 seconds each, verified module hashes,
+  loader order and a successful sensor reopen. Review import stack deltas
+  privately. Record dependency failures as FAIL pending written release-owner
+  disposition and retest after an approved update.
 - Create a signed tag only after both CI workflows pass.
 - Never publish or share cached TensorRT `.engine` files as portable assets.
 

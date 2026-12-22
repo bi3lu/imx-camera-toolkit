@@ -262,22 +262,55 @@ IMX_CAMERA_SENSOR=IMX219 IMX_CAMERA_SENSOR_ID=0 bash tests/hardware/native_teard
 Set `RUN` to an existing evidence directory and `HARDENED_MODULE` to the
 absolute path of the normal extension. Use a fresh output directory per run.
 Retain both build logs and CMake caches. The driver records library identities,
-loader initialization order, per-process diagnostics, JUnit and exit statuses.
-It loads ASan before libstdc++ so C++ exception interception is available at
+loader link maps, combined stdout/stderr, pytest JUnit and exit statuses.
+The driver checks distinct module hashes before probing and verifies them again
+afterwards. Both modules need a non-executable stack. The Release control also
+needs GNU_RELRO and immediate binding. Keep raw traces and stack paths private.
+The driver preloads ASan before libstdc++ so C++ exception interception is available at
 ONNX Runtime import. Each case gets a fresh interpreter and a 180-second
-deadline. The hardened control runs without sanitizer preloads.
+deadline. The hardened control runs without sanitizer preloads. Inspect the
+main Python PID's link map order in `*.loader.<pid>`. Constructor order can
+differ from library lookup order. Missing traces or sanitizer diagnostics fail
+the driver even when all seven rows in `status.tsv` show zero.
+
+Compare `import-stacks.tsv` with the original LeakSanitizer summaries. It groups
+direct and indirect leaked bytes by stack, stripping instruction addresses and
+preserving module offsets. Positive deltas include changes in interpreter and
+dependency initialization. Use them for investigation only. Always retain the
+full baseline and repeat with a fresh evidence directory after an approved
+runtime change.
 
 The earlier parity assertions passed before ASan reported a malloc/delete
 mismatch in process exit handlers. The allocation stack entered
 `fnet::String::String` during GStreamer plugin loading. The bridge owns a
 GstBuffer reference and its descriptor mapping. It destroys CUDA surface
 objects, unregisters the CUDA graphics resource, unmaps EGL, then unmaps and
-unrefs the buffer. The archived trace does not identify a bridge allocation.
+unrefs the buffer. The same cleanup runs on partial construction, including
+failure to create the first CUDA surface. The archived trace does not identify
+a bridge allocation.
+
+To reproduce the exit-handler failure independently on Jetson, use the same
+Python executable and compiler as the matrix in a clean shell. Capture stderr
+and the actual exit status.
+
+```bash
+asan=$(realpath -e "$(gcc -print-file-name=libasan.so)")
+cpp=$(realpath -e "$(gcc -print-file-name=libstdc++.so)")
+timeout -k 10s 180s env -u LSAN_OPTIONS LD_PRELOAD="$asan:$cpp" \
+  ASAN_OPTIONS=detect_leaks=1:alloc_dealloc_mismatch=1:halt_on_error=1:symbolize=1 \
+  "${PYTHON:-python}" -c 'import ctypes; lib = ctypes.CDLL("/usr/lib/aarch64-linux-gnu/nvidia/libnvfnet.so")'
+```
+
+Include the board, L4T, compiler, Python, runtime versions and library hashes
+from `environment.txt` with the redacted allocation and release stacks when
+requesting platform review. Keep JetPack libraries intact until a supported
+update is approved.
 
 Compare the bare interpreter, ONNX import, bridge import, direct vendor
 library load, and physical capture/close with the two parity runs. A matching
 stack in the vendor-only process isolates that failure from toolkit capture.
-Keep the gate open until instrumented physical parity completes through exit
-with zero status and clean diagnostics, or the release owner explicitly records
-a disposition for a verified upstream issue. Record package versions and repeat
-the matrix after any dependency change. Use the normal binary for timings.
+Require all seven clean exits and a successful sensor reopen. Record any
+dependency failure as FAIL and request a written release-owner disposition.
+A disposition does not turn a failing measurement into a pass. Record
+package versions and repeat the matrix after any dependency change. Use the
+normal binary for timings.
