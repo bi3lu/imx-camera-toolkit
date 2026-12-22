@@ -222,20 +222,52 @@ compare against that baseline.
 
 ### Optional remote live controls on Jetson
 
-- On the physical target, select a fixed exposure in microseconds and linear
-  gain approved for the active sensor at 1280×720 and 30 FPS. Set
-  `IMX_CAMERA_SENSOR`, `IMX_CAMERA_SENSOR_ID`, `IMX_MCP_TEST_EXPOSURE_US` and
-  `IMX_MCP_TEST_GAIN`. Run the following in the JetPack environment:
 
-  ```bash
-  uv run --frozen --extra mcp --group dev pytest -m hardware --no-cov \
-    tests/hardware/test_mcp_jetson.py::test_live_controls_preserve_shared_capture
-  ```
+### Verify effective live controls
 
-- Record sensor, JetPack/L4T, active mode, power mode, control values and
-  result. Verify exposure and gain on the sensor, continued raw and JPEG
-  delivery, stable recovery count and a rejected reset. Reopen the camera and
-  confirm normal automatic operation after the trial.
+On Jetson reserve the camera, verify the Argus ID and corresponding
+`/dev/videoN` identify the same physical sensor and confirm approval for that
+sensor, explicit mode, 1280×720 at 30 FPS and both fixed settings. Check the
+active driver limits and device-tree gain scale. Set `IMX_CAMERA_SENSOR`,
+`IMX_CAMERA_SENSOR_ID`, `IMX_MCP_APPROVED_MODE`, `IMX_MCP_TEST_EXPOSURE_US`
+and `IMX_MCP_TEST_GAIN` (linear). Keep values and raw logs private.
+
+If supported, set `IMX_MCP_SENSOR_METADATA` to an installed, trusted site
+module with a nonblocking `read(buffer)` returning the current source
+Gst.Buffer's effective `(exposure_ns: int, analog_gain: float)` or `None`.
+Use documented sensor metadata only. Never retain the buffer, map pixels,
+write files from the callback or substitute property or V4L2 readback.
+Record provider provenance, line duration and gain quantization privately.
+Set absolute `IMX_MCP_EXPOSURE_TOLERANCE_NS` and `IMX_MCP_GAIN_TOLERANCE`
+from these bounds before testing. No vendor reader ships with this test.
+Missing or partial metadata leaves physical sign-off **BLOCKED** even if
+pytest exits successfully with a skip.
+
+Run separately in the prepared JetPack environment, with unbuffered native
+output. Confirm sensor release and reset the lighting between processes.
+
+```bash
+umask 077
+stdbuf -oL -eL .venv/bin/python -m pytest -s -ra -m hardware --no-cov \
+  tests/hardware/test_mcp_jetson.py::test_live_controls_preserve_shared_capture
+IMX_MCP_DIRECT_ARGUS=1 stdbuf -oL -eL .venv/bin/python -m pytest -s -ra -m hardware --no-cov \
+  tests/hardware/test_mcp_jetson.py::test_direct_argus_ranges
+```
+
+- Compare negotiated caps, actual Argus mode and measured source PTS cadence
+  (27–33 FPS diagnostic band) against the request. A mode's maximum FPS alone
+  cannot establish delivery rate. Check one committed revision, no-op, both
+  denied resets, unchanged live source, zero recoveries and raw/JPEG progress.
+- Choose lighting that distinguishes both automatic values from the target.
+  Each phase discards 30 buffers then checks 30 within a five-second total
+  bound. Require all fixed samples within tolerance. On fresh automatic
+  capture change lighting within three seconds of the prompt and hold it
+  steady. Check unlocked AE, cleared ranges and a median response.
+- The direct probe sets just the two equal-endpoint range strings on the
+  running GObject. Correlate any invalid maximum gain or exposure warnings
+  with the individual setters, sampling and shutdown. Compare against the
+  toolkit's V4L2 path. Investigate both warnings before sign-off. Preserve
+  separate exit codes, logs, SHA, environment and sanitized summaries.
 - With the deployed issuer and TLS proxy, repeat the operator call, no-op,
   rejected reset and observer denial while the application's consumers run.
   Correlate the committed revision and field names with the durable audit

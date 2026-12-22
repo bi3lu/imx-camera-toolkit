@@ -1,6 +1,7 @@
 """Verify atomic admission of remote camera control transitions."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -129,3 +130,109 @@ def test_policy_bounds_and_elapsed_cooldown(monkeypatch: pytest.MonkeyPatch) -> 
     assert (
         controls.apply({"controls": {"exposure_us": 6000}}, lambda: True).revision == 2
     )
+
+
+@pytest.fixture
+def imx219_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Bind the video node to a linear fixed-point IMX219 mode."""
+    from imx_camera_toolkit._internal.camera.controls import v4l2
+
+    monkeypatch.setattr(v4l2, "_SYS", tmp_path)
+    video = tmp_path / "class/video4linux/video0"
+    video.mkdir(parents=True)
+    (video / "name").write_text("vi-output, imx219 10-0010\n")
+    mode = tmp_path / "bus/i2c/devices/10-0010/of_node/mode4"
+    mode.mkdir(parents=True)
+    for field, value in {
+        "gain_factor": 16,
+        "min_gain_val": 16,
+        "max_gain_val": 170,
+        "step_gain_val": 1,
+    }.items():
+        (mode / field).write_bytes(f"{value}\0".encode())
+    return mode
+
+
+def test_live_imx219_units_and_revision(
+    imx219_mode: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the CPU live path through the device command and failed retry."""
+    from unittest.mock import Mock
+
+    from imx_camera_toolkit._internal.camera.controls import v4l2
+    from imx_camera_toolkit._internal.camera.errors import CameraReadError
+    from imx_camera_toolkit._internal.mcp import control_adapter
+
+    now = 0
+    monkeypatch.setattr(control_adapter, "time", Mock(monotonic_ns=lambda: now))
+    run = Mock(return_value=Mock(returncode=0))
+    monkeypatch.setattr(v4l2, "subprocess", Mock(run=run))
+    camera = Camera()
+    backend = Mock()
+    monkeypatch.setattr(camera, "_backend", backend)
+    monkeypatch.setattr(camera, "_running", Mock(is_set=lambda: True))
+    controller = CameraController(
+        runtime_handler=lambda update: camera.apply_argus_properties(
+            update.source_properties, allow_restart=False
+        )
+    )
+    controls = LiveControls(ControlPolicy(controller, 1, (1000, 5000), (1, 3)))
+    patch = {"controls": {"exposure_us": 5000, "gain": 2.0}}
+    update = controls.apply(patch, lambda: True)
+    assert update.revision == 1
+    assert controls.apply(patch, lambda: True).changed_fields == ()
+    for field in ("gain", "exposure_us"):
+        with pytest.raises(MCPError) as denied:
+            controls.apply({"controls": {field: None}}, lambda: True)
+        assert denied.value.code == "permission_denied"
+    run.assert_called_once_with(
+        ["v4l2-ctl", "-d", "/dev/video0", "--set-ctrl=exposure=5000,gain=32"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+    )
+    for call in backend.argus_source.set_property.call_args_list:
+        assert call.args[0] not in {
+            "exposuretimerange",
+            "gainrange",
+            "ispdigitalgainrange",
+            "aelock",
+        }
+    now = 1_000_000
+    run.return_value.returncode = 1
+    with pytest.raises(CameraReadError):
+        controls.apply({"controls": {"gain": 3, "exposure_us": 4000}}, lambda: True)
+    assert run.call_count == 2
+    assert controller.revision == 1 and controller.settings == update.settings
+    assert camera._argus_properties == update.source_properties
+
+
+@pytest.mark.parametrize("invalid", ["missing", "ambiguous", "decibel", "outside"])
+def test_imx219_rejects_unsupported_gain_before_writing(
+    imx219_mode: Path, invalid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsupported gain must also prevent the paired exposure write."""
+    from shutil import copytree
+    from unittest.mock import Mock
+
+    from imx_camera_toolkit._internal.camera.controls.v4l2 import V4L2Controls
+    from imx_camera_toolkit._internal.camera.errors import CameraReadError
+
+    if invalid == "missing":
+        (imx219_mode / "gain_factor").unlink()
+    elif invalid == "ambiguous":
+        other = copytree(imx219_mode, imx219_mode.with_name("mode2"))
+        (other / "gain_factor").write_bytes(b"32\0")
+    elif invalid == "decibel":
+        (imx219_mode.parent / "use_decibel_gain").write_bytes(b"true\0")
+    else:
+        (imx219_mode / "max_gain_val").write_bytes(b"31\0")
+    device = V4L2Controls(0)
+    write = Mock()
+    monkeypatch.setattr(device, "set_controls", write)
+    with pytest.raises(CameraReadError):
+        device.apply_manual_controls(
+            (), ('exposuretimerange="5000000 5000000"', 'gainrange="2 2"')
+        )
+    write.assert_not_called()

@@ -496,5 +496,8 @@ A competing call can receive HTTP 429 or 503 at admission. A new change during
 the cooldown returns `rate_limited` with `retry_after_ms`. Successful replies
 contain the committed allowlisted settings, revision, outcome (`applied` or
 `unchanged`) and `restart_required: false`. Settings describe controller state.
+Confirm the Argus-to-video-device mapping before enabling the policy and
+[verify actual sensor values](../RELEASE_CHECKLIST.md#verify-effective-live-controls)
+with per-frame metadata on each approved mode.
 If the client disconnects during hardware application, reconcile the durable
 result by request ID before retrying.
