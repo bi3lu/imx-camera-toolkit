@@ -4,10 +4,10 @@ requires-python = ">=3.10, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v2'",
     "(python_full_version >= '3.11' and sys_platform != 'emscripten' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v2') or (python_full_version == '3.11.*' and sys_platform == 'emscripten' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v2')",
-    "python_full_version < '3.11' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v2'",
     "python_full_version >= '3.11' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v2'",
-    "python_full_version < '3.11' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v2'",
     "python_full_version >= '3.11' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v2'",
+    "python_full_version < '3.11' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v2'",
+    "python_full_version < '3.11' and extra == 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v2'",
     "python_full_version < '3.11' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v1' and extra != 'group-21-imx-mcp-runtime-spike-sdk-v2'",
 ]
 conflicts = [[
@@ -393,7 +393,7 @@ wheels = [
 
 [[package]]
 name = "imx-camera-toolkit"
-version = "0.8.3"
+version = "0.9.0"
 source = { editable = "../../" }
 
 [package.optional-dependencies]
@@ -406,10 +406,12 @@ preview = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", marker = "extra == 'model-security'", specifier = ">=50.0,<51" },
-    { name = "cryptography", marker = "extra == 'tensorrt-test'", specifier = ">=50.0,<51" },
+    { name = "anyio", marker = "extra == 'mcp'", specifier = ">=4.9,<5.0" },
+    { name = "cryptography", marker = "extra == 'model-security'", specifier = ">=50.0,<52" },
+    { name = "cryptography", marker = "extra == 'tensorrt-test'", specifier = ">=50.0,<52" },
     { name = "fastapi", marker = "extra == 'preview'", specifier = ">=0.116,<1.0" },
     { name = "fastapi", marker = "extra == 'production-preview'", specifier = ">=0.116,<1.0" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = "==2.3.0" },
     { name = "numpy", marker = "extra == 'tensorrt-test'", specifier = ">=1.21,<2.0" },
     { name = "onnx", marker = "extra == 'tensorrt-test'", specifier = ">=1.22,<2.0" },
     { name = "onnxruntime", marker = "extra == 'tensorrt-test'", specifier = ">=1.18,<1.24" },
@@ -421,12 +423,12 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'preview'", specifier = ">=0.35,<1.0" },
     { name = "uvicorn", marker = "extra == 'production-preview'", specifier = ">=0.35,<1.0" },
 ]
-provides-extras = ["preview", "production-preview", "tensorrt", "tensorrt-build", "model-security", "tensorrt-test"]
+provides-extras = ["preview", "production-preview", "mcp", "tensorrt", "tensorrt-build", "model-security", "tensorrt-test"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "black", specifier = ">=26.10.1,<27.0" },
-    { name = "cryptography", specifier = ">=50.0,<51" },
+    { name = "cryptography", specifier = ">=50.0,<52" },
     { name = "httpx", specifier = ">=0.28,<1.0" },
     { name = "mypy", specifier = ">=1.15,<3.0" },
     { name = "pytest", specifier = ">=9.0.3,<10.0" },
