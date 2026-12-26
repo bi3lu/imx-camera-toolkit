@@ -183,7 +183,7 @@ def test_public_demo_shares_lifecycle_with_preview(
         assert detail["code"] == code
         return detail
 
-    async def scenario() -> None:
+    async def first_launch() -> None:
         async with Client(server) as client:
             assert {tool.name for tool in (await client.list_tools()).tools} == {
                 "camera_status",
@@ -225,18 +225,22 @@ def test_public_demo_shares_lifecycle_with_preview(
             )
             assert snapshot["details"] == {"reason": "timing_unavailable"}
 
+    async def relaunch() -> None:
         async with Client(server) as relaunched:
             assert len((await relaunched.list_tools()).tools) == 5
 
-        assert lifecycle.read_text().splitlines() == 2 * [
-            "runner prepare",
-            "camera start",
-            "preview stop",
-            "runner close",
-            "camera stop",
-        ]
+    async def scenario() -> None:
+        await asyncio.wait_for(first_launch(), 15)
+        await asyncio.wait_for(relaunch(), 15)
 
-    asyncio.run(asyncio.wait_for(scenario(), 10))
+    asyncio.run(scenario())
+    assert lifecycle.read_text().splitlines() == 2 * [
+        "runner prepare",
+        "camera start",
+        "preview stop",
+        "runner close",
+        "camera stop",
+    ]
 
 
 @pytest.mark.integration

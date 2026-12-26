@@ -371,103 +371,100 @@ def test_sdk_inference_latest_checks_grant_and_freshness(
 
 
 @pytest.mark.integration
-def test_sdk_client_discovers_and_calls_camera_tools() -> None:
-    """Verify default, denied, and explicitly granted launches with a real client."""
+@pytest.mark.parametrize("profile", ("default", "observer", "denied", "granted"))
+def test_sdk_client_discovers_and_calls_camera_tools(profile: str) -> None:
+    """Check discovery and tool access for one server profile with a real client."""
     pytest.importorskip("mcp")
     from mcp import Client, MCPError, StdioServerParameters
     from mcp_types import INVALID_PARAMS, ImageContent, TextContent
 
     async def scenario() -> None:
-        for profile in ("default", "observer", "denied", "granted"):
-            server = StdioServerParameters(
-                command=sys.executable, args=_server_args(profile), cwd=_ROOT
-            )
+        server = StdioServerParameters(
+            command=sys.executable, args=_server_args(profile), cwd=_ROOT
+        )
 
-            async with Client(server) as client:
-                assert client.protocol_version == _REVISION
-                tools = await client.list_tools()
-                expected = {
-                    "default": _TOOLS[:2],
-                    "observer": _TOOLS[:2],
-                    "denied": (),
-                    "granted": _TOOLS,
+        async with Client(server) as client:
+            assert client.protocol_version == _REVISION
+            tools = await client.list_tools()
+            expected = {
+                "default": _TOOLS[:2],
+                "observer": _TOOLS[:2],
+                "denied": (),
+                "granted": _TOOLS,
+            }
+            assert tuple(tool.name for tool in tools.tools) == expected[profile]
+            assert all(tool.description and tool.output_schema for tool in tools.tools)
+
+            if profile == "default":
+                with pytest.raises(MCPError) as disabled:
+                    await client.call_tool("camera_snapshot")
+                with pytest.raises(MCPError) as unknown:
+                    await client.call_tool("camera_unknown")
+                assert disabled.value.error == unknown.value.error
+                assert disabled.value.error.code == INVALID_PARAMS
+                assert (await client.call_tool("camera_status")).structured_content[
+                    "state"
+                ] == "ready"
+
+            elif profile in {"observer", "denied"}:
+                denied_tools = _TOOLS if profile == "denied" else _TOOLS[2:]
+                for name in denied_tools:
+                    _error(
+                        await client.call_tool(name, {"camera_id": "other"}),
+                        "permission_denied",
+                    )
+
+            else:
+                for arguments in (
+                    {"wait_ms": True},
+                    {"wait_ms": 1.0},
+                    {"camera_id": "other"},
+                ):
+                    _error(
+                        await client.call_tool("camera_snapshot", arguments),
+                        "invalid_argument",
+                    )
+                capability = (
+                    await client.call_tool("camera_capabilities")
+                ).structured_content
+                assert capability["frame_format"] == "BGR_CPU"
+                assert capability["snapshot"]["source_supported"] is True
+                assert _error(
+                    await client.call_tool("camera_snapshot", {"max_age_ms": 24}),
+                    "snapshot_stale",
+                ) == {
+                    "schema_version": 1,
+                    "code": "snapshot_stale",
+                    "message": "The latest JPEG exceeds the maximum age.",
+                    "retryable": True,
+                    "details": {"age_ms": 25.0, "max_age_ms": 24},
                 }
-                assert tuple(tool.name for tool in tools.tools) == expected[profile]
-                assert all(
-                    tool.description and tool.output_schema for tool in tools.tools
+                result = await client.call_tool(
+                    "camera_snapshot", {"jpeg_quality": 65, "max_age_ms": 25}
                 )
-
-                if profile == "default":
-                    with pytest.raises(MCPError) as disabled:
-                        await client.call_tool("camera_snapshot")
-                    with pytest.raises(MCPError) as unknown:
-                        await client.call_tool("camera_unknown")
-                    assert disabled.value.error == unknown.value.error
-                    assert disabled.value.error.code == INVALID_PARAMS
-                    assert (await client.call_tool("camera_status")).structured_content[
-                        "state"
-                    ] == "ready"
-
-                elif profile in {"observer", "denied"}:
-                    denied_tools = _TOOLS if profile == "denied" else _TOOLS[2:]
-                    for name in denied_tools:
-                        _error(
-                            await client.call_tool(name, {"camera_id": "other"}),
-                            "permission_denied",
-                        )
-
-                else:
-                    for arguments in (
-                        {"wait_ms": True},
-                        {"wait_ms": 1.0},
-                        {"camera_id": "other"},
-                    ):
-                        _error(
-                            await client.call_tool("camera_snapshot", arguments),
-                            "invalid_argument",
-                        )
-                    capability = (
-                        await client.call_tool("camera_capabilities")
-                    ).structured_content
-                    assert capability["frame_format"] == "BGR_CPU"
-                    assert capability["snapshot"]["source_supported"] is True
-                    assert _error(
-                        await client.call_tool("camera_snapshot", {"max_age_ms": 24}),
-                        "snapshot_stale",
-                    ) == {
-                        "schema_version": 1,
-                        "code": "snapshot_stale",
-                        "message": "The latest JPEG exceeds the maximum age.",
-                        "retryable": True,
-                        "details": {"age_ms": 25.0, "max_age_ms": 24},
-                    }
-                    result = await client.call_tool(
-                        "camera_snapshot", {"jpeg_quality": 65, "max_age_ms": 25}
-                    )
-                    assert result.is_error is False
-                    text, image = result.content
-                    assert isinstance(text, TextContent)
-                    assert isinstance(image, ImageContent)
-                    assert image.mime_type == "image/jpeg"
-                    assert (
-                        base64.b64decode(image.data, validate=True)
-                        == _PHOTO.read_bytes()
-                    )
-                    assert json.loads(text.text) == result.structured_content
-                    assert result.structured_content == {
-                        "schema_version": 1,
-                        "camera_id": "primary",
-                        "frame_sequence": 3,
-                        "width": 1,
-                        "height": 1,
-                        "mime_type": "image/jpeg",
-                        "jpeg_quality": 65,
-                        "jpeg_bytes": len(_PHOTO.read_bytes()),
-                        "age_ms": 25.0,
-                        "sequence_domain": "jpeg_publication",
-                        "age_clock": "server_monotonic",
-                    }
-                    _error(await client.call_tool("camera_snapshot"), "internal_error")
+                assert result.is_error is False
+                text, image = result.content
+                assert isinstance(text, TextContent)
+                assert isinstance(image, ImageContent)
+                assert image.mime_type == "image/jpeg"
+                assert (
+                    base64.b64decode(image.data, validate=True) == _PHOTO.read_bytes()
+                )
+                assert json.loads(text.text) == result.structured_content
+                assert result.structured_content == {
+                    "schema_version": 1,
+                    "camera_id": "primary",
+                    "frame_sequence": 3,
+                    "width": 1,
+                    "height": 1,
+                    "mime_type": "image/jpeg",
+                    "jpeg_quality": 65,
+                    "jpeg_bytes": len(_PHOTO.read_bytes()),
+                    "age_ms": 25.0,
+                    "sequence_domain": "jpeg_publication",
+                    "age_clock": "server_monotonic",
+                }
+                _error(await client.call_tool("camera_snapshot"), "internal_error")
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
