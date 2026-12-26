@@ -24,6 +24,7 @@ guide when choosing between CPU, GPU, MJPEG, WebRTC, and HLS paths.
 | [Local MCP SDK and transport ADR](adr/ADR-mcp-local-sdk-and-transport.md) | Maintainers and client integrators | Reproduce the versioned stdio profile, protocol errors, snapshot exchange and shutdown behavior. |
 | [Remote live camera controls](mcp/README.md#remote-live-camera-controls) | Application owners | Configure operator write ranges, cooldown and audit for a shared camera. |
 | [Remote MCP security review](mcp/remote-security-review.md) | Release maintainers | Check control evidence and open deployment gates before enabling remote access. |
+| [Remote MCP validation report](mcp/remote-validation-report.md) | Deployment operators and reviewers | Record identity, load, reconnect, physical writes and audit evidence per attempt. |
 | [Remote MCP TLS deployment](MCP_SECURITY.md) | Operators | Provision the private socket and TLS proxy and verify a scoped call from a second machine. |
 | [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) | Maintainers and deployment engineers | Review the resource-server contract and the issuer and client verification required before deployment. |
 | [Remote MCP audit and telemetry](mcp/remote-audit.md) | Maintainers and deployment engineers | Correlate requests and configure local logging, retention, and control audit. |

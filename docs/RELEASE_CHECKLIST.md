@@ -236,6 +236,7 @@ compare against that baseline.
   throttling, second-subject access and recovery alongside the camera,
   inference and preview metrics.
   Include control and preview authorization tests for any such tools shipped.
+  [Remote validation report template](mcp/remote-validation-report.md) ·
   [Remote security review and open gates](mcp/remote-security-review.md) ·
   [TLS deployment and second-operator trial](MCP_SECURITY.md) ·
   [Remote MCP OAuth ADR](adr/ADR-mcp-remote-oauth.md) ·
