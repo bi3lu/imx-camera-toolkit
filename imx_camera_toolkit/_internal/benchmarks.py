@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -11,9 +12,12 @@ from typing import Protocol
 from .camera.camera import Camera, CameraConfig, CameraTimeoutError
 from .camera.gpu_camera import GpuCamera
 from .camera.models import GpuFrame
+from .consumers.latest import LatestFrameSubscription
 from .stream.stream import MJPEGStream
 from .telemetry import TegrastatsSampler
 from .testing.mock_camera import MockCamera
+
+logger = logging.getLogger(__name__)
 
 BENCHMARK_JPEG = b"\xff\xd8\xff\xd9"
 CpuModel = Callable[[object], object]
@@ -264,6 +268,26 @@ def benchmark_camera_capture(
     )
 
 
+def _next_gpu_frame(
+    subscription: LatestFrameSubscription[GpuFrame], previous: int, timeout: float
+) -> GpuFrame:
+    """Transfer one newer lease to the caller within a single wait budget."""
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    while remaining > 0:
+        frame = subscription.receive(remaining)
+        if frame is None:
+            break
+        if frame.sequence > previous:
+            return frame
+        frame.release()
+        remaining = deadline - time.monotonic()
+
+    raise CameraTimeoutError(
+        f"GPU camera did not provide a frame within {timeout:.1f}s"
+    )
+
+
 def benchmark_gpu_capture(
     frames: int = 300,
     *,
@@ -272,7 +296,16 @@ def benchmark_gpu_capture(
     consumer: Callable[[GpuFrame], object] | None = None,
     resource_sampler: ResourceSampler | None = None,
 ) -> CameraBenchmarkResult:
-    """Benchmark stable NVMM capture and an optional GPU consumer."""
+    """Measure distinct NVMM frames captured after the initial snapshot.
+
+    The consumer borrows each lease until it returns. Retain an independent
+    lease for work that outlives the callback. Waiting for a fresh frame,
+    including discarding startup frames, shares one timeout per sample.
+
+    Raises:
+        CameraTimeoutError: If no newer frame arrives within the timeout.
+        ValueError: If benchmark arguments are invalid.
+    """
     if frames <= 0:
         raise ValueError("frames must be greater than zero")
 
@@ -289,32 +322,51 @@ def benchmark_gpu_capture(
     latencies_ns: list[int] = []
 
     with camera:
-        initial_stats = camera.stats()
         sampler.start()
-        started_at = time.monotonic()
-        started_cpu = time.process_time()
-
         try:
+            # GpuCamera records each sequence before publishing to the hub.
+            # Even an initially empty slot can receive a pre-counted frame.
+            started_ns = time.monotonic_ns()
+            started_cpu = time.process_time()
+            initial_stats = camera.stats()
+            previous = initial_stats.captured_frames
+            first_sequence = None
+
             for _ in range(frames):
-                frame = subscription.receive(timeout)
+                frame = _next_gpu_frame(subscription, previous, timeout)
+                try:
+                    if first_sequence is None:
+                        first_sequence = frame.sequence
+                    previous = frame.sequence
+                    if consumer is not None:
+                        consumer(frame)
 
-                if frame is None:
-                    raise CameraTimeoutError(
-                        f"GPU camera did not provide a frame within {timeout:.1f}s"
+                    latencies_ns.append(
+                        max(time.monotonic_ns() - frame.timestamp_ns, 0)
                     )
+                finally:
+                    frame.release()
 
-                if consumer is not None:
-                    consumer(frame)
-
-                latencies_ns.append(max(time.monotonic_ns() - frame.timestamp_ns, 0))
-
-        finally:
+            final_stats = camera.stats()
             cpu_seconds = time.process_time() - started_cpu
-            duration = max(time.monotonic() - started_at, 1e-9)
+            duration = max(time.monotonic_ns() - started_ns, 1) / 1_000_000_000
+        finally:
             gpu_percent = sampler.stop()
 
-        final_stats = camera.stats()
-
+    logger.info(
+        "GPU %dx%d target_fps=%d initial=%d first=%d last=%d final=%d "
+        "received=%d source_drops=%d duration_seconds=%.9f",
+        resolved_config.output_width,
+        resolved_config.output_height,
+        resolved_config.fps,
+        initial_stats.captured_frames,
+        first_sequence,
+        previous,
+        final_stats.captured_frames,
+        len(latencies_ns),
+        final_stats.dropped_frames - initial_stats.dropped_frames,
+        duration,
+    )
     mean_latency_ms = sum(latencies_ns) / len(latencies_ns) / 1_000_000
     return CameraBenchmarkResult(
         name="gpu-consumer" if consumer is not None else "gpu-capture",

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import json
 import time
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 
 import pytest
 
-from imx_camera_toolkit._internal import benchmarks
+from imx_camera_toolkit._internal import benchmarks, cli
 from imx_camera_toolkit._internal.benchmarks import (
     benchmark_camera_capture,
     benchmark_capture,
@@ -16,8 +20,10 @@ from imx_camera_toolkit._internal.benchmarks import (
     benchmark_gpu_capture,
     benchmark_streaming,
 )
+from imx_camera_toolkit._internal.camera.camera import CameraTimeoutError
 from imx_camera_toolkit._internal.camera.config import CameraConfig
-from imx_camera_toolkit._internal.camera.models import CameraStats, Frame
+from imx_camera_toolkit._internal.camera.models import CameraStats, Frame, GpuFrame
+from imx_camera_toolkit._internal.consumers.latest import LatestFrameHub
 from imx_camera_toolkit._internal.telemetry import TegrastatsSampler
 from imx_camera_toolkit._internal.testing import mock_gpu_frame
 
@@ -65,7 +71,7 @@ class _FakePhysicalCamera:
         assert timeout > 0
         assert previous_frame_number < self.sequence + 1
         self.sequence += 1
-        image = bytearray((self.sequence,))
+        image = bytearray((self.sequence % 256,))
         self.frame = Frame(
             image=image,
             sequence=self.sequence,
@@ -97,52 +103,84 @@ class _FakeResourceSampler:
     def stop(self) -> float:
         """Return one deterministic aggregate."""
         assert self.started
+        self.started = False
         return self.gpu_percent
 
 
 class _FakeGpuSubscription:
-    """Produce one fresh borrowed test frame on every receive."""
+    """Drive the real latest slot at deterministic receive boundaries."""
 
     def __init__(self, camera: _FakeGpuCamera) -> None:
         self.camera = camera
+        self.slot = camera.hub.subscribe("benchmark-gpu")
+        self.waits: list[float] = []
+        self.leases: list[GpuFrame] = []
 
-    def receive(self, timeout: float) -> object:
-        """Return one unique frame immediately."""
-        assert timeout > 0
-        self.camera.sequence += 1
-        return mock_gpu_frame(
-            object(),
-            sequence=self.camera.sequence,
-            timestamp_ns=time.monotonic_ns(),
-            width=self.camera.config.output_width,
-            height=self.camera.config.output_height,
-        )
+    def receive(self, timeout: float) -> GpuFrame | None:
+        """Deliver pending work or simulate the next camera tick."""
+        self.waits.append(timeout)
+        frame = self.slot.receive(0)
+        if frame is None and self.camera.mode == "in-flight":
+            self.camera.mode = "fresh"
+            self.camera.publish(already_counted=True)
+        elif frame is None and self.camera.mode != "timeout":
+            self.camera.publish()
+        if frame is None:
+            frame = self.slot.receive(0)
+        if frame is not None:
+            self.leases.append(frame)
+        self.camera.now_ns += 1_000_000
+        return frame
 
 
 class _FakeGpuCamera:
-    """Stable GPU camera test double for benchmark orchestration."""
+    """Simulate capture accounting before independent hub publication."""
 
-    def __init__(self, config: CameraConfig) -> None:
+    def __init__(self, config: CameraConfig, mode: str = "fresh") -> None:
         self.config = config
+        self.mode = mode
         self.sequence = 0
+        self.now_ns = time.monotonic_ns()
+        self.drops = 0
+        self.snapshots: list[int] = []
+        self.hub = LatestFrameHub[GpuFrame](
+            retain=lambda frame: frame.retain(), release=lambda frame: frame.release()
+        )
+        self.subscription = _FakeGpuSubscription(self)
+
+    def publish(self, *, already_counted: bool = False) -> None:
+        """Complete one source read and publish its retained leases."""
+        if not already_counted:
+            self.sequence += 1
+        frame = mock_gpu_frame(
+            object(), sequence=self.sequence, timestamp_ns=self.now_ns
+        )
+        self.hub.publish(frame)
+        frame.release()
 
     def subscribe_latest(self, name: str) -> _FakeGpuSubscription:
-        """Create the benchmark's independent latest-frame slot."""
-        assert name == "benchmark-gpu"
-        return _FakeGpuSubscription(self)
+        """Return the benchmark's independent latest-frame slot."""
+        assert name == self.subscription.slot.name
+        return self.subscription
 
     def __enter__(self) -> _FakeGpuCamera:
-        """Start no external resources."""
+        """Optionally start with a captured frame before the first snapshot."""
+        if self.mode == "in-flight":
+            self.sequence += 1
+        elif self.mode in {"pending", "timeout"}:
+            self.publish()
         return self
 
     def __exit__(self, *_: object) -> None:
-        """Stop no external resources."""
+        """Release retained hub and pending leases."""
+        self.hub.close()
 
     def stats(self) -> CameraStats:
-        """Expose counters matching frames emitted by the subscription."""
+        """Expose counts independently of delivery to the consumer."""
+        self.snapshots.append(self.sequence)
         return CameraStats(
             captured_frames=self.sequence,
-            dropped_frames=0,
+            dropped_frames=self.drops,
             capture_fps=30.0,
             last_frame_timestamp_ns=None,
             recovery_count=0,
@@ -213,25 +251,157 @@ def test_camera_benchmark_reports_latency_cpu_gpu_and_resolution(
     assert result.backend == "cpu"
 
 
-def test_gpu_benchmark_uses_stable_latest_frame_path(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("mode", "initial"), [("fresh", 0), ("pending", 1), ("in-flight", 1)]
+)
+def test_gpu_benchmark_window(
+    monkeypatch: pytest.MonkeyPatch, mode: str, initial: int
 ) -> None:
-    """GPU reports must avoid polling duplicate frames and expose resources."""
-    monkeypatch.setattr(benchmarks, "GpuCamera", _FakeGpuCamera)
+    """Exclude startup reads even when hub publication races the snapshot."""
+    camera = _FakeGpuCamera(CameraConfig(output_width=1920, output_height=1080), mode)
+    camera.now_ns = 0
+    monkeypatch.setattr(benchmarks, "GpuCamera", lambda config: camera)
+    monkeypatch.setattr(
+        benchmarks,
+        "time",
+        SimpleNamespace(
+            monotonic_ns=lambda: camera.now_ns,
+            monotonic=lambda: camera.now_ns / 1e9,
+            process_time=lambda: camera.now_ns / 2e9,
+        ),
+    )
     consumed: list[int] = []
+
+    def consume(frame: GpuFrame) -> None:
+        """Simulate a synchronous consumer with a known processing cost."""
+        assert frame.valid
+        consumed.append(frame.sequence)
+        camera.now_ns += frame.sequence * 1_000_000
 
     result = benchmark_gpu_capture(
         frames=3,
-        config=CameraConfig(output_width=1920, output_height=1080),
-        consumer=lambda frame: consumed.append(frame.sequence),
+        config=camera.config,
+        consumer=consume,
         resource_sampler=_FakeResourceSampler(62.5),
     )
 
-    assert consumed == [1, 2, 3]
-    assert result.frames_per_second > 0
+    assert consumed == [initial + 1, initial + 2, initial + 3]
+    assert camera.snapshots == [initial, initial + 3]
+    assert result.frames == result.captured_frames == 3
+    assert result.dropped_frames == 0
+    assert result.duration_seconds == pytest.approx((9 + 4 * initial) / 1000)
+    assert result.frames_per_second == pytest.approx(3 / result.duration_seconds)
+    assert result.mean_latency_ms == 3 + initial
+    assert result.p95_latency_ms == 4 + initial
+    assert result.process_cpu_percent == pytest.approx(50)
     assert result.gpu_utilization_percent == 62.5
-    assert (result.width, result.height) == (1920, 1080)
-    assert result.backend == "gpu"
+    assert (result.width, result.height, result.backend) == (1920, 1080, "gpu")
+    assert all(not frame.valid for frame in camera.subscription.leases)
+
+
+def test_gpu_benchmark_slow_consumer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Keep replacements and a final unread capture separate from source drops."""
+    camera = _FakeGpuCamera(CameraConfig(), "pending")
+    monkeypatch.setattr(benchmarks, "GpuCamera", lambda config: camera)
+    consumed: list[int] = []
+
+    def consume(frame: GpuFrame) -> None:
+        """Interleave publications while a received lease is in use."""
+        consumed.append(frame.sequence)
+        camera.publish()
+        if len(consumed) == 1:
+            camera.publish()
+            camera.drops += 1
+        assert frame.valid
+
+    with caplog.at_level("INFO", logger=benchmarks.__name__):
+        result = benchmark_gpu_capture(
+            2, consumer=consume, resource_sampler=_FakeResourceSampler()
+        )
+
+    assert consumed == [2, 4]
+    assert camera.snapshots == [1, 5]
+    assert result.frames == 2 and result.captured_frames == 4
+    assert result.dropped_frames == 1
+    assert camera.subscription.slot.dropped_frames == 1
+    assert "initial=1 first=2 last=4 final=5 received=2 source_drops=1" in caplog.text
+    assert all(not frame.valid for frame in camera.subscription.leases)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_gpu_benchmark_failure_cleanup(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Release leases and stop sampling on timeout or consumer failure."""
+    camera = _FakeGpuCamera(CameraConfig(), mode)
+    camera.now_ns = 0
+    monkeypatch.setattr(benchmarks, "GpuCamera", lambda config: camera)
+    monkeypatch.setattr(
+        benchmarks,
+        "time",
+        SimpleNamespace(
+            monotonic_ns=lambda: camera.now_ns,
+            monotonic=lambda: camera.now_ns / 1e9,
+            process_time=time.process_time,
+        ),
+    )
+    sampler = _FakeResourceSampler()
+
+    def fail(frame: GpuFrame) -> None:
+        """Fail after receipt while the lease is still valid."""
+        assert frame.valid
+        raise RuntimeError("consumer failed")
+
+    with pytest.raises(CameraTimeoutError if mode == "timeout" else RuntimeError):
+        benchmark_gpu_capture(1, timeout=0.01, consumer=fail, resource_sampler=sampler)
+    if mode == "timeout":
+        assert camera.subscription.waits == pytest.approx([0.01, 0.009])
+    assert camera.hub.closed and not sampler.started
+    assert len(camera.subscription.leases) == 1
+    assert not camera.subscription.leases[0].valid
+
+
+def test_jetson_benchmark_json_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the workflow command and Python stdout capture with host doubles."""
+    monkeypatch.setattr(benchmarks, "Camera", _FakePhysicalCamera)
+    monkeypatch.setattr(
+        benchmarks, "GpuCamera", lambda config: _FakeGpuCamera(config, "pending")
+    )
+    monkeypatch.setattr(benchmarks, "TegrastatsSampler", _FakeResourceSampler)
+    output = io.StringIO()
+    with redirect_stdout(output):
+        status = cli.main(
+            [
+                "benchmark",
+                "jetson",
+                "--resolution",
+                "all",
+                "--backend",
+                "all",
+                "--sensor-id",
+                "0",
+                "--frames",
+                "300",
+                "--fps",
+                "30",
+                "--json",
+            ]
+        )
+    assert status == 0
+    rows = json.loads(output.getvalue())
+    assert isinstance(rows, list) and len(rows) == 4
+    assert {(r["backend"], r["width"], r["height"]) for r in rows} == {
+        (backend, width, height)
+        for backend in ("cpu", "gpu")
+        for width, height in ((1280, 720), (1920, 1080))
+    }
+    for row in rows:
+        assert row["frames"] == row["captured_frames"] == 300
+        assert row["dropped_frames"] == 0
+        assert row["frames_per_second"] == pytest.approx(300 / row["duration_seconds"])
+        assert row["gpu_utilization_percent"] == 37.5
 
 
 def test_tegrastats_parser_accepts_jetpack_gr3d_output() -> None:

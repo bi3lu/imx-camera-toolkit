@@ -107,10 +107,16 @@ jobs:
           uv run --no-sync python - <<'PY'
           import io
           import json
+          import logging
           import os
           from contextlib import redirect_stdout
           from pathlib import Path
           from imx_camera_toolkit._internal.cli import main
+
+          evidence = Path(os.environ["EVIDENCE_DIR"])
+          logger = logging.getLogger("imx_camera_toolkit._internal.benchmarks")
+          logger.setLevel(logging.INFO)
+          logger.addHandler(logging.FileHandler(evidence / "benchmark-gpu.log"))
 
           # Argus writes to fd 1. Capture only the CLI's Python output.
           output = io.StringIO()
@@ -120,12 +126,16 @@ jobs:
                              "--frames", "300", "--fps", "30", "--json"])
           if status:
               raise SystemExit(status)
+          (evidence / "benchmark.json").write_text(output.getvalue())
           rows = json.loads(output.getvalue())
+          if not isinstance(rows, list) or len(rows) != 4 or any(r["frames"] != 300 for r in rows):
+              raise SystemExit("expected four 300-frame capture benchmarks")
+          if any(r["captured_frames"] < r["frames"] for r in rows if r["backend"] == "gpu"):
+              raise SystemExit("GPU receives exceed measured captures")
           expected = {(backend, width, height) for backend in ("cpu", "gpu")
                       for width, height in ((1280, 720), (1920, 1080))}
           if {(r["backend"], r["width"], r["height"]) for r in rows} != expected:
               raise SystemExit("incomplete capture benchmark matrix")
-          (Path(os.environ["EVIDENCE_DIR"]) / "benchmark.json").write_text(output.getvalue())
           PY
       - name: Archive Jetson release evidence
         if: always() && env.EVIDENCE_DIR != ''

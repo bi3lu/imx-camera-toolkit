@@ -7,6 +7,25 @@ keeps only the latest JPEG frame in memory.
 This design is intended for live previews and streaming: a slow consumer gets
 the newest available frame instead of accumulating a queue of stale frames.
 
+## GPU capture benchmark
+
+The GPU benchmark subscribes before camera startup. Each successful read
+increments the camera sequence and capture count before the hub delivers the
+frame. A frame already counted at the initial snapshot can therefore arrive
+after that snapshot. The benchmark releases it and waits for a newer sequence
+within the same timeout. The synchronous consumer borrows each measured lease
+until it returns and must retain a separate lease for asynchronous work.
+
+The monotonic interval brackets both counter snapshots, waits and consumer
+work. It excludes camera startup and sampler startup and shutdown. FPS counts
+distinct measured receives per second. Mean and nearest-rank p95 latency run
+from the frame's monotonic timestamp through the callback, in milliseconds.
+Process CPU is process time divided by elapsed time as a percentage. GPU
+utilization is the sampler average or `null` when unavailable.
+
+See the [Jetson release checks](../../../docs/RELEASE_CHECKLIST.md#gpu-benchmark-accounting)
+for counter reconciliation.
+
 ## Internal architecture
 
 The public `Camera` class is a coordinator. It owns lifecycle and capture
