@@ -39,7 +39,7 @@ class ParityRunner(TensorRTRunner):
 
 
 class NoTF32Runner(ParityRunner):
-    """Force the diagnostic FP32 arm to build without TF32 permission."""
+    """Force the diagnostic arm to build without TF32 permission."""
 
     _disable_tf32 = True
 
