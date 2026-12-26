@@ -53,6 +53,27 @@ the repository default branch. Restrict runner access to this trusted workflow a
 Archive the benchmark together with `nvpmodel -q`, `jetson_clocks --show`,
 JetPack/L4T version, sensor, cooling state, model hash, and TensorRT version.
 
+### GPU benchmark accounting
+
+Run the [Jetson workflow](../.github/workflows/jetson-hardware.yml) resource
+step with Python stdout capture to isolate native Argus output. Preserve
+`benchmark.json` and `benchmark-gpu.log` per attempt. Require exactly one
+CPU and GPU row at each of 1280×720 and 1920×1080 with 300 receives each
+at a requested 30 FPS. Check measured FPS against `frames / duration_seconds`
+and review latency and resource fields with the
+[measurement definitions](../imx_camera_toolkit/_internal/camera/README.md#gpu-capture-benchmark).
+
+For each GPU row verify `initial < first <= last <= final` and
+`captured_frames = final - initial`. Reconcile any excess over `frames`:
+
+- `first - initial - 1` captures skipped before the first receive,
+- `last - first + 1 - received` sequences skipped between receives,
+- `final - last` captures counted before the final snapshot after the last receive.
+
+A slow consumer can leave gaps or a pending frame. `dropped_frames` counts
+source drops separately. Investigate missing diagnostics, negative differences
+or unexplained gaps before sign-off. Keep baseline and candidate evidence separate.
+
 ## Release gate
 
 - The local MCP SDK decision is accepted for the tested Jetson configuration.
