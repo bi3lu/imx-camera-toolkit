@@ -4,7 +4,7 @@ name: Quality
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, develop]
 
 permissions:
   contents: read
@@ -183,6 +183,8 @@ jobs:
       - name: Verify the locked MCP runtime from each distribution
         run: |
           root="$PWD"
+          EXPECTED_VERSION=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          export EXPECTED_VERSION
           consumer_dir=$(mktemp -d)
           uv export --frozen --extra mcp --no-dev --no-emit-project --no-hashes \
             --output-file "$consumer_dir/constraints.txt" > /dev/null
@@ -193,11 +195,18 @@ jobs:
             uv pip install --python "$env_dir/bin/python" -c constraints.txt "${artifact}[mcp]"
             "$env_dir/bin/imx-camera" mcp --help
             "$env_dir/bin/python" -I - <<'PY'
+          import os
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+          import imx_camera_toolkit
           from imx_camera_toolkit import Camera
           from imx_camera_toolkit._internal.mcp import require_sdk_version
           from imx_camera_toolkit._internal.mcp.launcher import CameraReadAdapter, CameraSnapshotAdapter, MCPHost
           from imx_camera_toolkit._internal.mcp.sdk_server import create_camera_server
 
+          assert Path(imx_camera_toolkit.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert imx_camera_toolkit.__version__ == version("imx-camera-toolkit") == os.environ["EXPECTED_VERSION"]
           require_sdk_version()
           camera = Camera()
           create_camera_server(MCPHost(CameraReadAdapter(camera, backend="cpu"), CameraSnapshotAdapter(camera)))
@@ -221,6 +230,13 @@ jobs:
           if missing := required - included:
               raise SystemExit(f"SBOM is missing locked MCP components: {sorted(missing)}")
           PY
+      - name: Bind tested distributions and SBOM to the checkout
+        run: |
+          git rev-parse HEAD > dist/revision.txt
+          test "$(cat dist/revision.txt)" = "$GITHUB_SHA"
+          cd dist
+          sha256sum revision.txt *.whl *.tar.gz sbom.cdx.json | tee SHA256SUMS
+          sha256sum --check SHA256SUMS
       - name: Archive tested distributions and SBOM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -3,6 +3,9 @@
 Use this checklist before tagging a release that changes either stable capture
 path. A host-only green workflow is not sufficient evidence for Jetson support.
 
+Use the [candidate report](release-candidate-report.md) to verify the Quality
+artifact before installation and record independent reader and client results.
+
 ## Host gate
 
 ```bash
