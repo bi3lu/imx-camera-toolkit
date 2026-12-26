@@ -105,8 +105,11 @@ python3 deploy/mcp/verify.py --resource https://camera.example/mcp \
 The probe verifies TLS hostname and CA, public discovery, preflight, exact
 Host and Origin, query rejection, missing and invalid credentials, insufficient
 scope, slow upload, disconnect and a successful scoped JSON-RPC call. Remove
-the credential files after the run. Repeat with a revoked token and after
-issuer rotation using fresh credentials. For introspection secret rotation,
+the credential files after the run. Use the real client to confirm a revoked
+bearer receives HTTP 401. The probe expects a valid observer for its slow
+upload and final status call. Repeat the probe with fresh credentials after
+issuer rotation. Record each attempt in the
+[validation report](mcp/remote-validation-report.md). For introspection secret rotation,
 provision the replacement, atomically replace the root-owned file, restart the
 backend, verify a scoped call, then retire the previous secret. For certificate
 renewal install the new chain and matching key together, restart the dedicated
