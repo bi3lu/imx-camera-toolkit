@@ -194,9 +194,13 @@ Each `.engine` has an adjacent JSON metadata file containing:
 - complete dynamic min/opt/max shape profile.
 - SHA-256 of the serialized engine itself.
 
-Default builds keep schema 2. A diagnostic FP32 build with TF32 disabled
-uses schema 3 and requires `disable_tf32: true`. This keeps older readers from
-accepting the diagnostic engine and preserves existing default caches.
+Default builds keep schema 2. Pass `disable_tf32=True` to `TensorRTRunner`
+to clear the TF32 builder flag and verify readback. This uses schema 3 for
+FP32 or schema 4 for FP16. Both require `disable_tf32: true`. FP16 remains
+enabled in the latter profile. Use separate cache directories for comparisons.
+With FP16 selected, `IMX_MCP_COMPARE_FP16_TF32=1` adds a cold diagnostic
+arm to the operator parity test. Inspect its JSON separately. Its outcome
+does not qualify the default cold and cached engines.
 
 The runner deserializes a cache entry only when every field matches. Missing,
 corrupt, empty, or incompatible entries cause an ONNX rebuild and atomic local

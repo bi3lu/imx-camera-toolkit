@@ -64,10 +64,8 @@ class EngineCacheMetadata:
         if self.precision not in {"fp16", "fp32"}:
             raise InferenceConfigurationError("precision must be fp16 or fp32")
 
-        if not isinstance(self.disable_tf32, bool) or (
-            self.disable_tf32 and self.precision != "fp32"
-        ):
-            raise InferenceConfigurationError("TF32 override requires FP32 precision")
+        if not isinstance(self.disable_tf32, bool):
+            raise InferenceConfigurationError("disable_tf32 must be a boolean")
 
         if not self.input_name:
             raise InferenceConfigurationError("input_name must be non-empty")
@@ -84,8 +82,9 @@ class EngineCacheMetadata:
 
     def as_dict(self) -> dict[str, object]:
         """Return deterministic JSON-compatible metadata."""
+        strict_schema = 3 if self.precision == "fp32" else 4
         return {
-            "schema_version": 3 if self.disable_tf32 else 2,
+            "schema_version": strict_schema if self.disable_tf32 else 2,
             **({"disable_tf32": True} if self.disable_tf32 else {}),
             "onnx_sha256": self.onnx_sha256,
             "tensorrt_version": self.tensorrt_version,
@@ -102,7 +101,13 @@ class EngineCacheMetadata:
         schema = value.get("schema_version")
         if not (
             (schema == 2 and "disable_tf32" not in value)
-            or (schema == 3 and value.get("disable_tf32") is True)
+            or (
+                value.get("disable_tf32") is True
+                and (
+                    (schema == 3 and value.get("precision") == "fp32")
+                    or (schema == 4 and value.get("precision") == "fp16")
+                )
+            )
         ):
             raise InferenceConfigurationError("unsupported engine metadata schema")
 
@@ -124,7 +129,7 @@ class EngineCacheMetadata:
                 tensorrt_version=str(value["tensorrt_version"]),
                 compute_capability=tuple(int(item) for item in capability),  # type: ignore[arg-type]
                 precision=str(value["precision"]),
-                disable_tf32=schema == 3,
+                disable_tf32=schema in (3, 4),
                 input_name=str(value["input_name"]),
                 shape_profile=ShapeProfile(
                     minimum=tuple(int(item) for item in profile["min"]),

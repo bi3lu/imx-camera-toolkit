@@ -300,6 +300,8 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
     arms = [(precision, precision), (diagnostic, diagnostic)]
     if precision == "fp16":
         arms.insert(1, ("fp16-cached", "fp16"))
+        if os.getenv("IMX_MCP_COMPARE_FP16_TF32") == "1":
+            arms.insert(2, ("fp16-no-tf32", "fp16"))
     if os.getenv("IMX_MCP_COMPARE_TF32") == "1":
         arms.append(("fp32-no-tf32", "fp32"))
     cold: dict[str, Any] = {}
@@ -315,7 +317,9 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                 cache,
                 precision=mode,
                 interop=interop,
-                runner_type=NoTF32Runner if label == "fp32-no-tf32" else ParityRunner,
+                runner_type=(
+                    NoTF32Runner if label.endswith("-no-tf32") else ParityRunner
+                ),
             )
             assert isinstance(runner, ParityRunner)
             try:
@@ -373,7 +377,17 @@ def test_operator_model_outputs_match_onnx_runtime(tmp_path: Path) -> None:
                         for a, b in itertools.combinations(actual.values(), 2)
                     )
                 )
-                if mode == "fp16" and precision == "fp16":
+                if label == "fp16-no-tf32":
+                    flags = runner.builder_flags
+                    passed[label] = (
+                        passed[label]
+                        and flags is not None
+                        and flags["FP16"] is True
+                        and flags["TF32"] is False
+                        and report["engine"].get("disable_tf32") is True
+                        and report["engine"]["schema_version"] == 4
+                    )
+                elif mode == "fp16" and precision == "fp16":
                     shape = model_shape()
                     identity = EngineCacheMetadata(
                         onnx_sha256=digest,
