@@ -457,6 +457,18 @@ def test_frame_spec_preserves_gpu_capture_identity() -> None:
     assert spec.format is FrameFormat.NV12_NVMM
 
 
+def test_tf32_policy_rejects_non_boolean_values(tmp_path: Path) -> None:
+    """Reject truthy strings before loading TensorRT or accessing the model."""
+    shape = (1, 3, 64, 64)
+    with pytest.raises(InferenceConfigurationError, match="disable_tf32"):
+        TensorRTRunner(
+            tmp_path / "model.onnx",
+            cache_dir=tmp_path,
+            shape_profile=ShapeProfile(shape, shape, shape),
+            disable_tf32="false",  # type: ignore[arg-type]
+        )
+
+
 def test_tf32_policy_is_part_of_engine_identity(tmp_path: Path) -> None:
     """Never reuse diagnostic engines under the default policy or vice versa."""
     shape = (1, 3, 64, 64)
@@ -476,10 +488,18 @@ def test_tf32_policy_is_part_of_engine_identity(tmp_path: Path) -> None:
         cache.store(b"engine", policy)
         assert cache.load(policy) == b"engine"
         assert cache.load(other) is None
+    half = replace(strict, precision="fp16")
+    assert half.as_dict()["schema_version"] == 4
+    assert EngineCacheMetadata.from_dict(half.as_dict()) == half
+    cache.store(b"half", half)
+    assert cache.load(half) == b"half"
+    assert cache.load(replace(half, disable_tf32=False)) is None
+    assert cache.load(strict) is None
     with pytest.raises(InferenceConfigurationError):
-        replace(strict, precision="fp16")
+        EngineCacheMetadata.from_dict({**half.as_dict(), "schema_version": 3})
     for bad in (
         {"schema_version": 2},
+        {"schema_version": 4},
         {"disable_tf32": "true"},
         {"disable_tf32": False},
     ):
@@ -526,5 +546,16 @@ def test_tf32_control_checks_builder_readback(
     config.get_flag.return_value = False
     strict._configure_tf32(trt, config)
     config.clear_flag.assert_called_with(1)
+    for precision in ("fp32", "fp16"):
+        requested = TensorRTRunner(
+            tmp_path / "model.onnx",
+            cache_dir=tmp_path,
+            precision=precision,
+            disable_tf32=True,
+            shape_profile=ShapeProfile(shape, shape, shape),
+        )
+        config.reset_mock()
+        requested._configure_tf32(trt, config)
+        config.clear_flag.assert_called_once_with(1)
     assert strict.builder_flags is not None
     assert strict.builder_flags["TF32"] is False
