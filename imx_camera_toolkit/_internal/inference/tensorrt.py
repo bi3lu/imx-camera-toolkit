@@ -66,6 +66,7 @@ class TensorRTRunner:
         shape_profile: ShapeProfile,
         inference_shape: tuple[int, ...] | None = None,
         precision: str = "fp16",
+        disable_tf32: bool = False,
         workspace_size: int = 1 << 30,
         channel_order: str = "RGB",
         scale: float = 1.0 / 255.0,
@@ -90,6 +91,9 @@ class TensorRTRunner:
         self._shape_profile = shape_profile
         self._inference_shape = inference_shape or shape_profile.optimum
         self._precision = precision.lower()
+        if not isinstance(disable_tf32, bool):
+            raise InferenceConfigurationError("disable_tf32 must be a boolean")
+        self._disable_tf32 = self._disable_tf32 or disable_tf32
         self._workspace_size = workspace_size
         self._channel_order = channel_order.upper()
         self._scale = scale
@@ -508,7 +512,7 @@ class TensorRTRunner:
         return self._numpy
 
     def _configure_tf32(self, trt: ModuleType, config: Any) -> None:
-        """Keep builder defaults unless a diagnostic runner requires TF32 off."""
+        """Clear TF32 on request and verify the builder accepted the policy."""
         if self._disable_tf32:
             flag = getattr(trt.BuilderFlag, "TF32", None)
             if flag is None:

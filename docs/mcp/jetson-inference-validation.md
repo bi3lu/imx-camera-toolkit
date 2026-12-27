@@ -245,6 +245,22 @@ blocked until the approved profile passes. Record the board, sensor, power
 mode, JetPack/L4T, commands and actual results alongside the revision.
 Share sanitized evidence only, excluding tensors, models and engines.
 
+### Isolate TF32 in FP16 builds
+
+For a separate diagnostic attempt, run the FP16 block above with
+`export IMX_MCP_COMPARE_FP16_TF32=1` inside the subshell before pytest.
+Leave `NVIDIA_TF32_OVERRIDE` unset. Allow time for an additional cold build.
+Keep all four reports, including `operator-parity-fp16-no-tf32.json`.
+Check that this arm missed the cache, kept FP16 enabled, read back TF32
+as disabled and recorded schema 4 with `disable_tf32: true`. Compare its
+input digest, preprocessing, bindings and failed channels with the default
+cold build on that same frame. If both builds disabled TF32, record that
+the run provides no flag contrast.
+
+Inspect the diagnostic report even when pytest passes. Its numerical result
+does not change the required cold and cached FP16 outcomes or their tolerances.
+Unset the comparison flag for ordinary qualification runs.
+
 ## Diagnose FP32 parity on Jetson
 
 Use the device setup above. Obtain the expected SHA-256 independently from
